@@ -5,7 +5,7 @@
     "owner": "tubig",
     "version": "1.0.0",
     "orientation": "portrait",
-    "icon": "./assets/icon.png",
+    "icon": "./assets/Logo.jpg",
     "userInterfaceStyle": "light",
     "ios": {
       "supportsTablet": true,
@@ -18,8 +18,8 @@
     "android": {
       "adaptiveIcon": {
         "backgroundColor": "#E6F4FE",
-        "foregroundImage": "./assets/android-icon-foreground.png",
-        "monochromeImage": "./assets/android-icon-monochrome.png"
+        "foregroundImage": "./assets/Logo.jpg",
+        "monochromeImage": "./assets/Logo.jpg"
       },
       "package": "com.alex0425.Tubig_time",
       "permissions": [
@@ -33,7 +33,7 @@
       ]
     },
     "web": {
-      "favicon": "./assets/favicon.png",
+      "favicon": "./assets/Logo.jpg",
       "bundler": "metro"
     },
     "plugins": [
