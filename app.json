@@ -1,8 +1,8 @@
 {
   "expo": {
     "name": "Tubig_time",
-    "slug": "tubig",
-    "owner": "tubigtime",
+    "slug": "Alex",
+    "owner": "tubig",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
@@ -29,7 +29,9 @@
         "RECEIVE_BOOT_COMPLETED",
         "MODIFY_AUDIO_SETTINGS",
         "ACCESS_COARSE_LOCATION",
-        "ACCESS_FINE_LOCATION"
+        "ACCESS_FINE_LOCATION",
+        "android.permission.ACCESS_COARSE_LOCATION",
+        "android.permission.ACCESS_FINE_LOCATION"
       ]
     },
     "web": {
@@ -59,6 +61,11 @@
           }
         }
       ]
-    ]
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "613e1c12-99ce-41e2-a505-05302e9e328b"
+      }
+    }
   }
 }
