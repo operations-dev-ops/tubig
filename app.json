@@ -1,7 +1,8 @@
 {
   "expo": {
     "name": "Tubig_time",
-    "slug": "tubigtime",
+    "slug": "tubig",
+    "owner": "tubigtime",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
@@ -17,8 +18,8 @@
     "android": {
       "adaptiveIcon": {
         "backgroundColor": "#E6F4FE",
-        "foregroundImage": "./assets/Logo.jpg",
-        "monochromeImage": "./assets/Logo.jpg"
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
       },
       "package": "com.alex0425.Tubig_time",
       "permissions": [
@@ -58,11 +59,6 @@
           }
         }
       ]
-    ],
-    "extra": {
-      "eas": {
-        "projectId": "154de51d-17ba-42e3-b87c-249f6a882ef8"
-      }
-    }
+    ]
   }
 }
