@@ -24,10 +24,11 @@
       "permissions": [
         "VIBRATE",
         "POST_NOTIFICATIONS",
-        "SCHEDULE_EXACT_ALARM",
         "WAKE_LOCK",
         "RECEIVE_BOOT_COMPLETED",
-        "MODIFY_AUDIO_SETTINGS"
+        "MODIFY_AUDIO_SETTINGS",
+        "ACCESS_COARSE_LOCATION",
+        "ACCESS_FINE_LOCATION"
       ]
     },
     "web": {
@@ -41,7 +42,12 @@
           "sounds": []
         }
       ],
-      "expo-status-bar",
+      [
+        "expo-location",
+        {
+          "locationAlwaysAndWhenInUsePermission": "Allow Tubig Time to check local temperature for your daily water goal."
+        }
+      ],
       [
         "expo-build-properties",
         {

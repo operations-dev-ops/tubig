@@ -27,33 +27,83 @@ const SNOOZE_MINUTES_PER_GLASS = 20;
 const ALARM_VIBRATION_DURATION_MS = 60 * 1000;
 const ALARM_REPEAT_GAP_MS = 5 * 60 * 1000;
 const ALARM_CYCLE_MS = ALARM_VIBRATION_DURATION_MS + ALARM_REPEAT_GAP_MS;
-const ALARM_CHANNEL_ID = 'tubig-alarm-sound-v9';
+
+const ALARM_SOUND_ONLY_CHANNEL_ID = 'tubig-alarm-sound-only-v11';
+const ALARM_VIBRATE_ONLY_CHANNEL_ID = 'tubig-alarm-vibrate-only-v11';
 const ALARM_NOTIFICATION_IDS_KEY = '@tubig_alarm_notif_ids';
 const ALARM_SOUND_URL = 'https://actions.google.com/sounds/v1/alarms/alarm_clock.ogg';
 
-const EXACT_ONE_MINUTE_PATTERN = (() => {
-  const pattern = [0];
-  for (let i = 0; i < 60; i++) {
-    pattern.push(700, 300);
-  }
-  return pattern;
-})();
+// Safe short repeating pattern for Android Vibration
+const SAFE_PULSE_PATTERN = [0, 700, 300];
 
 const API_BASE_URL = 'http://192.168.254.104:5000/api';
 
-try {
-  Notifications.setNotificationHandler({
-    handleNotification: async () => ({
-      shouldShowAlert: true,
-      shouldShowBanner: true,
-      shouldShowList: true,
-      shouldPlaySound: true,
-      shouldSetBadge: false,
-    }),
-  });
-} catch (e) {
-  console.log('Notification handler init error:', e);
+class AppErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { hasError: false, errorMessage: '' };
+  }
+
+  static getDerivedStateFromError(error) {
+    return { hasError: true, errorMessage: String(error?.message || error || 'Unknown error') };
+  }
+
+  componentDidCatch(error, info) {
+    console.log('App crashed caught by ErrorBoundary:', error, info);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <View style={errorStyles.container}>
+          <Text style={errorStyles.title}>Tubig Time Recovery</Text>
+          <Text style={errorStyles.body}>
+            May na-detect na error sa pag-load ng app: {this.state.errorMessage}
+          </Text>
+          <TouchableOpacity
+            style={errorStyles.btn}
+            onPress={() => this.setState({ hasError: false, errorMessage: '' })}
+          >
+            <Text style={errorStyles.btnText}>Reload App</Text>
+          </TouchableOpacity>
+        </View>
+      );
+    }
+    return this.props.children;
+  }
 }
+
+const errorStyles = StyleSheet.create({
+  container: {
+    flex: 1,
+    backgroundColor: '#EAF8FC',
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 24,
+  },
+  title: {
+    fontSize: 20,
+    fontWeight: '900',
+    color: '#083344',
+    marginBottom: 10,
+  },
+  body: {
+    fontSize: 13,
+    color: '#3B6E80',
+    textAlign: 'center',
+    marginBottom: 18,
+  },
+  btn: {
+    backgroundColor: '#0284C7',
+    paddingHorizontal: 20,
+    paddingVertical: 12,
+    borderRadius: 14,
+  },
+  btnText: {
+    color: '#FFFFFF',
+    fontWeight: '800',
+  },
+});
 
 const parsePositiveInt = (rawText) => {
   const trimmed = String(rawText ?? '').trim();
@@ -223,7 +273,8 @@ const BackArrowIcon = ({ color = '#083344', size = 20 }) => (
   </Svg>
 );
 
-export default function App() {
+function TubigTimeMain() {
+  const [isAppReady, setIsAppReady] = useState(false);
   const [deviceId, setDeviceId] = useState(null);
   const [cloudStatus, setCloudStatus] = useState('Local Only');
   const [dailyScreen, setDailyScreen] = useState('Home');
@@ -249,6 +300,7 @@ export default function App() {
     'Checking local temperature for your daily cups...'
   );
   const [remindersEnabled, setRemindersEnabled] = useState(true);
+  const [isDeviceMuted, setIsDeviceMuted] = useState(false);
   const [nextAlarmTimeLabel, setNextAlarmTimeLabel] = useState('');
   const [snoozeUntil, setSnoozeUntil] = useState(null);
   const [snoozeMinutesApplied, setSnoozeMinutesApplied] = useState(0);
@@ -271,70 +323,190 @@ export default function App() {
   const initialOsAlarmScheduledRef = useRef(false);
   const alarmSoundRef = useRef(null);
   const isMountedRef = useRef(true);
+  const isDeviceMutedRef = useRef(false);
 
   const safeSetState = (fn) => {
     if (isMountedRef.current) fn();
   };
 
+  /**
+   * Checks whether the phone is currently muted / in silent or vibrate-only mode.
+   * Returns true if muted (vibrate only), false if unmuted (sound only).
+   */
+  const detectDeviceMutedState = async () => {
+    try {
+      // 1. Optional native system volume/ringer check if installed
+      try {
+        const SystemSetting = require('react-native-system-setting')?.default;
+        if (SystemSetting) {
+          if (typeof SystemSetting.getRingerMode === 'function') {
+            const ringerMode = await SystemSetting.getRingerMode();
+            // Android AudioManager: 0 = RINGER_MODE_SILENT, 1 = RINGER_MODE_VIBRATE, 2 = RINGER_MODE_NORMAL
+            if (ringerMode === 0 || ringerMode === 1) {
+              isDeviceMutedRef.current = true;
+              safeSetState(() => setIsDeviceMuted(true));
+              return true;
+            }
+            if (ringerMode === 2) {
+              isDeviceMutedRef.current = false;
+              safeSetState(() => setIsDeviceMuted(false));
+              return false;
+            }
+          }
+          if (typeof SystemSetting.getVolume === 'function') {
+            const ringVol = await SystemSetting.getVolume('ring');
+            const mediaVol = await SystemSetting.getVolume('music');
+            if (Number(ringVol) <= 0 || Number(mediaVol) <= 0) {
+              isDeviceMutedRef.current = true;
+              safeSetState(() => setIsDeviceMuted(true));
+              return true;
+            }
+          }
+        }
+      } catch (e) {
+        // Fallback when react-native-system-setting is not linked
+      }
+
+      // 2. Fallback: Use expo-av silent switch behavior (playsInSilentModeIOS: false)
+      // When playsInSilentModeIOS is false, the OS mutes audio automatically if hardware silent/mute is active.
+      if (Audio && typeof Audio.setAudioModeAsync === 'function') {
+        await Audio.setAudioModeAsync({
+          allowsRecordingIOS: false,
+          staysActiveInBackground: true,
+          playsInSilentModeIOS: false,
+          shouldDuckAndroid: true,
+          playThroughEarpieceAndroid: false,
+        }).catch(() => {});
+      }
+
+      return isDeviceMutedRef.current;
+    } catch (e) {
+      return isDeviceMutedRef.current;
+    }
+  };
+
   const stopAlarmSound = async () => {
     try {
       if (alarmSoundRef.current) {
-        await alarmSoundRef.current.stopAsync().catch(() => {});
-        await alarmSoundRef.current.unloadAsync().catch(() => {});
+        const soundInstance = alarmSoundRef.current;
         alarmSoundRef.current = null;
+        await soundInstance.stopAsync().catch(() => {});
+        await soundInstance.unloadAsync().catch(() => {});
       }
     } catch (e) {
       console.log('Alarm sound stop error:', e);
     }
   };
 
-  const startAlarmSound = async () => {
+  /**
+   * Plays ONLY sound when device is NOT muted (ensures Vibration is cancelled).
+   */
+  const startSoundOnlyAlarm = async () => {
     try {
+      // Guarantee vibration does NOT run alongside sound
+      try {
+        Vibration.cancel();
+      } catch (e) {}
+
       await stopAlarmSound();
+
       if (Audio && typeof Audio.setAudioModeAsync === 'function') {
         await Audio.setAudioModeAsync({
           allowsRecordingIOS: false,
           staysActiveInBackground: true,
-          playsInSilentModeIOS: true,
+          playsInSilentModeIOS: false, // Respect device mute switch
           shouldDuckAndroid: false,
           playThroughEarpieceAndroid: false,
         }).catch(() => {});
       }
+
       if (Audio && Audio.Sound && typeof Audio.Sound.createAsync === 'function') {
         const { sound } = await Audio.Sound.createAsync(
           { uri: ALARM_SOUND_URL },
           { shouldPlay: true, isLooping: true, volume: 1.0 }
         );
-        alarmSoundRef.current = sound;
+        if (isMountedRef.current && shouldAlarmRunRef.current && !isDeviceMutedRef.current) {
+          alarmSoundRef.current = sound;
+        } else {
+          await sound.stopAsync().catch(() => {});
+          await sound.unloadAsync().catch(() => {});
+        }
       }
     } catch (e) {
       console.log('Alarm sound play error:', e);
     }
   };
 
+  /**
+   * Runs ONLY vibration when device IS muted (ensures Sound is stopped).
+   */
+  const startVibrationOnlyAlarm = async () => {
+    try {
+      // Guarantee sound does NOT run alongside vibration
+      await stopAlarmSound();
+      Vibration.cancel();
+      Haptics.notificationAsync?.(Haptics.NotificationFeedbackType.Warning)?.catch(() => {});
+      Vibration.vibrate(SAFE_PULSE_PATTERN, true);
+    } catch (e) {
+      console.log('Vibration alarm error:', e);
+    }
+  };
+
+  /**
+   * Triggers either Sound ONLY (if unmuted) OR Vibration ONLY (if muted).
+   */
+  const triggerExclusiveAlertBurst = async () => {
+    const muted = await detectDeviceMutedState();
+    if (muted) {
+      await startVibrationOnlyAlarm();
+    } else {
+      await startSoundOnlyAlarm();
+    }
+  };
+
   const setupNotificationChannelAndPermissions = async () => {
     try {
+      if (Notifications?.setNotificationHandler) {
+        Notifications.setNotificationHandler({
+          handleNotification: async () => {
+            const muted = isDeviceMutedRef.current;
+            return {
+              shouldShowAlert: true,
+              shouldShowBanner: true,
+              shouldShowList: true,
+              shouldPlaySound: !muted,
+              shouldSetBadge: false,
+            };
+          },
+        });
+      }
+
       if (Platform.OS === 'android' && Notifications?.setNotificationChannelAsync) {
-        const channelConfig = {
-          name: 'Tubig Time Sound & Vibration Alarm',
+        // Channel 1: Sound ONLY (when phone is NOT muted)
+        await Notifications.setNotificationChannelAsync(ALARM_SOUND_ONLY_CHANNEL_ID, {
+          name: 'Tubig Time Sound Alert (Unmuted)',
           importance: Notifications.AndroidImportance?.MAX ?? 5,
-          vibrationPattern: EXACT_ONE_MINUTE_PATTERN,
-          enableVibrate: true,
+          enableVibrate: false,
+          vibrationPattern: [0],
           sound: 'default',
           lockscreenVisibility: Notifications.AndroidNotificationVisibility?.PUBLIC ?? 1,
-        };
-        if (Notifications.AndroidAudioUsage && Notifications.AndroidAudioContentType) {
-          channelConfig.audioAttributes = {
-            usage: Notifications.AndroidAudioUsage.ALARM,
-            contentType: Notifications.AndroidAudioContentType.SONIFICATION,
-          };
-        }
-        await Notifications.setNotificationChannelAsync(ALARM_CHANNEL_ID, channelConfig);
+        }).catch((err) => console.log('Sound channel warning:', err));
+
+        // Channel 2: Vibration ONLY (when phone IS muted)
+        await Notifications.setNotificationChannelAsync(ALARM_VIBRATE_ONLY_CHANNEL_ID, {
+          name: 'Tubig Time Vibration Alert (Muted)',
+          importance: Notifications.AndroidImportance?.MAX ?? 5,
+          enableVibrate: true,
+          vibrationPattern: SAFE_PULSE_PATTERN,
+          sound: null,
+          lockscreenVisibility: Notifications.AndroidNotificationVisibility?.PUBLIC ?? 1,
+        }).catch((err) => console.log('Vibrate channel warning:', err));
       }
+
       if (Notifications?.getPermissionsAsync && Notifications?.requestPermissionsAsync) {
         const { status } = await Notifications.getPermissionsAsync();
         if (status !== 'granted') {
-          await Notifications.requestPermissionsAsync();
+          await Notifications.requestPermissionsAsync().catch(() => {});
         }
       }
     } catch (e) {
@@ -367,19 +539,28 @@ export default function App() {
     try {
       if (!Notifications?.scheduleNotificationAsync) return;
       await cancelScheduledAlarmNotification();
+      const muted = await detectDeviceMutedState();
       const firstClockLabel = formatAlarmClockTime(firstAlarmTimestampMs);
       safeSetState(() => setNextAlarmTimeLabel(firstClockLabel));
       const scheduledIds = [];
       const totalBatchCount = 12;
+
+      const timeIntervalType =
+        Notifications?.SchedulableTriggerInputTypes?.TIME_INTERVAL ?? 'timeInterval';
+
+      const activeChannelId = muted
+        ? ALARM_VIBRATE_ONLY_CHANNEL_ID
+        : ALARM_SOUND_ONLY_CHANNEL_ID;
+
       for (let i = 0; i < totalBatchCount; i++) {
         const triggerTimeMs = firstAlarmTimestampMs + i * ALARM_CYCLE_MS;
-        const delaySec = Math.max(2, Math.floor((triggerTimeMs - Date.now()) / 1000));
+        const delaySec = Math.max(5, Math.floor((triggerTimeMs - Date.now()) / 1000));
         const alarmClockLabel = formatAlarmClockTime(triggerTimeMs);
         const content = {
           title: `Time to drink water! (${alarmClockLabel})`,
           body: 'You need to drink 1 cup (250 ml) of water. Open Tubig Time and log your cup to stop the alarm.',
-          sound: 'default',
-          vibrate: EXACT_ONE_MINUTE_PATTERN,
+          sound: muted ? null : 'default',
+          vibrate: muted ? SAFE_PULSE_PATTERN : [],
           data: {
             alarmTime: alarmClockLabel,
             scheduledAt: triggerTimeMs,
@@ -390,12 +571,24 @@ export default function App() {
         }
         const trigger =
           Platform.OS === 'android'
-            ? { seconds: delaySec, repeats: false, channelId: ALARM_CHANNEL_ID }
-            : { seconds: delaySec, repeats: false };
+            ? {
+                type: timeIntervalType,
+                seconds: delaySec,
+                repeats: false,
+                channelId: activeChannelId,
+              }
+            : {
+                type: timeIntervalType,
+                seconds: delaySec,
+                repeats: false,
+              };
 
         const notifId = await Notifications.scheduleNotificationAsync({
           content,
           trigger,
+        }).catch((err) => {
+          console.log('Single notif schedule warning:', err);
+          return null;
         });
         if (notifId) scheduledIds.push(notifId);
       }
@@ -515,9 +708,16 @@ export default function App() {
   useEffect(() => {
     isMountedRef.current = true;
     const initApp = async () => {
-      await loadSavedDataAndCheckDate();
-      await setupNotificationChannelAndPermissions();
-      await checkWeatherAndSetupHeatAlert();
+      try {
+        await detectDeviceMutedState();
+        await setupNotificationChannelAndPermissions();
+        await loadSavedDataAndCheckDate();
+        await checkWeatherAndSetupHeatAlert();
+      } catch (e) {
+        console.log('Init sequence error:', e);
+      } finally {
+        safeSetState(() => setIsAppReady(true));
+      }
     };
     initApp();
 
@@ -526,19 +726,20 @@ export default function App() {
       if (Notifications?.addNotificationReceivedListener) {
         notifReceivedSub = Notifications.addNotificationReceivedListener(() => {
           if (shouldAlarmRunRef.current) {
-            try {
-              Vibration.cancel();
-              Haptics.notificationAsync?.(Haptics.NotificationFeedbackType.Warning)?.catch(() => {});
-              Vibration.vibrate(EXACT_ONE_MINUTE_PATTERN, false);
-              startAlarmSound();
-            } catch (e) {}
+            triggerExclusiveAlertBurst();
           }
         });
       }
     } catch (e) {}
 
-    const appStateSub = AppState.addEventListener('change', (nextState) => {
+    const appStateSub = AppState.addEventListener('change', async (nextState) => {
       if (nextState === 'active') {
+        const prevMuted = isDeviceMutedRef.current;
+        const currMuted = await detectDeviceMutedState();
+        // If mute state changed while burst is active, switch immediately between sound-only and vibrate-only
+        if (prevMuted !== currMuted && vibrationEndsAtRef.current > Date.now() && shouldAlarmRunRef.current) {
+          await triggerExclusiveAlertBurst();
+        }
         evaluateAlarmClockTick();
       }
     });
@@ -611,6 +812,7 @@ export default function App() {
     : recommendedGoalMl;
 
   useEffect(() => {
+    if (!isAppReady) return;
     const isGoalReached = activeIntake >= activeTotalGoal;
     const isSnoozed = snoozeUntil !== null && Date.now() < snoozeUntil;
     const active = Boolean(remindersEnabled && !isGoalReached && !isSnoozed);
@@ -631,7 +833,7 @@ export default function App() {
     if (nextVibrationAtRef.current === 0 && vibrationEndsAtRef.current === 0) {
       beginExactOneMinuteBurst();
     }
-  }, [remindersEnabled, activeIntake, activeTotalGoal, snoozeUntil]);
+  }, [isAppReady, remindersEnabled, activeIntake, activeTotalGoal, snoozeUntil]);
 
   const stopVibrationEngine = () => {
     if (stopVibrationTimeoutRef.current) {
@@ -668,14 +870,10 @@ export default function App() {
     vibrationEndsAtRef.current = now + ALARM_VIBRATION_DURATION_MS;
     nextVibrationAtRef.current = vibrationEndsAtRef.current + ALARM_REPEAT_GAP_MS;
     scheduleBackgroundAlarmBatch(nextVibrationAtRef.current);
-    try {
-      Vibration.cancel();
-      Haptics.notificationAsync?.(Haptics.NotificationFeedbackType.Warning)?.catch(() => {});
-      Vibration.vibrate(EXACT_ONE_MINUTE_PATTERN, false);
-      startAlarmSound();
-    } catch (err) {
-      console.log('Vibration/Sound error:', err);
-    }
+
+    // Run Sound ONLY (if unmuted) OR Vibration ONLY (if muted)
+    triggerExclusiveAlertBurst();
+
     stopVibrationTimeoutRef.current = setTimeout(() => {
       try {
         Vibration.cancel();
@@ -986,19 +1184,23 @@ export default function App() {
 
   const checkWeatherAndSetupHeatAlert = async () => {
     try {
-      const perm = await Location.requestForegroundPermissionsAsync();
+      if (!Location?.requestForegroundPermissionsAsync) {
+        await applyTemperatureHydrationRules(25);
+        return;
+      }
+      const perm = await Location.requestForegroundPermissionsAsync().catch(() => null);
       if (!perm || perm.status !== 'granted') {
         await applyTemperatureHydrationRules(25);
         return;
       }
       let location = null;
       if (typeof Location.getLastKnownPositionAsync === 'function') {
-        location = await Location.getLastKnownPositionAsync({});
+        location = await Location.getLastKnownPositionAsync({}).catch(() => null);
       }
       if (!location && typeof Location.getCurrentPositionAsync === 'function') {
         location = await Location.getCurrentPositionAsync({
           accuracy: Location.Accuracy?.Balanced ?? 3,
-        });
+        }).catch(() => null);
       }
       if (!location?.coords) {
         await applyTemperatureHydrationRules(25);
@@ -1071,7 +1273,12 @@ export default function App() {
     if (shouldAlarmRunRef.current) {
       beginExactOneMinuteBurst();
     }
-    Alert.alert('Snooze Cancelled', '1-minute sound & vibration alarm (every 5 minutes) is active again.');
+    Alert.alert(
+      'Snooze Cancelled',
+      isDeviceMutedRef.current
+        ? '1-minute vibration alert (phone muted) every 5 minutes is active again.'
+        : '1-minute sound alert (phone unmuted) every 5 minutes is active again.'
+    );
   };
 
   const trimSnoozeForRemovedDrink = async (amountMl, nextIntakeAfterTrim, currentGoalMl) => {
@@ -2358,7 +2565,7 @@ export default function App() {
       {renderScreenHeader('Drink Snooze', 'Settings')}
       <View style={[styles.card, { backgroundColor: cardBg, borderColor }]}>
         <View style={styles.rowBetween}>
-          <Text style={[styles.cardTitle, { color: textColor }]}>Sound & Vibration Alert</Text>
+          <Text style={[styles.cardTitle, { color: textColor }]}>Smart Alert Mode</Text>
           <TouchableOpacity
             style={[
               styles.pillToggle,
@@ -2378,15 +2585,18 @@ export default function App() {
             <Text style={styles.pillToggleText}>{remindersEnabled ? 'ON' : 'OFF'}</Text>
           </TouchableOpacity>
         </View>
+        <Text style={[styles.helperText, { color: subTextColor, marginTop: 8, marginBottom: 4 }]}>
+          Active Output: {isDeviceMuted ? 'Vibration Only (Phone Muted)' : 'Sound Only (Phone Unmuted)'}
+        </Text>
         {nextAlarmTimeLabel ? (
-          <View style={[styles.activeSnoozeBox, { backgroundColor: surfaceSoftBg, borderColor, marginTop: 12, marginBottom: isSnoozedNow ? 8 : 0 }]}>
+          <View style={[styles.activeSnoozeBox, { backgroundColor: surfaceSoftBg, borderColor, marginTop: 8, marginBottom: isSnoozedNow ? 8 : 0 }]}>
             <Text style={[styles.activeSnoozeText, { color: textColor }]}>
               Next Alarm Time: {nextAlarmTimeLabel}
             </Text>
           </View>
         ) : null}
         {isSnoozedNow && (
-          <View style={[styles.activeSnoozeBox, { backgroundColor: surfaceSoftBg, borderColor, marginTop: nextAlarmTimeLabel ? 0 : 12 }]}>
+          <View style={[styles.activeSnoozeBox, { backgroundColor: surfaceSoftBg, borderColor, marginTop: nextAlarmTimeLabel ? 0 : 8 }]}>
             <View style={styles.rowBetween}>
               <Text style={[styles.activeSnoozeText, { color: textColor, flex: 1 }]}>
                 Paused ({snoozeMinutesApplied}m total) • Alarm in {formatCountdown(remainingSnoozeSec)}
@@ -2426,7 +2636,7 @@ export default function App() {
         </Text>
         <Text style={[styles.helperText, { color: subTextColor, marginBottom: 0 }]}>
           • 1 Cup = 250 ml standard measurement{'\n'}
-          • Sound + Vibration Alarm: 1 minute active burst, 5 minutes interval (works in background/charging){'\n'}
+          • Smart Exclusive Alarm: Sound only when phone is unmuted; Vibration only when phone is muted (1 minute active burst, 5 minutes interval){'\n'}
           • Smart Snooze: +20 minutes pause per cup logged{'\n'}
           • Dual Target Modes: Weather Recommendation & Custom Cup Target with independent progress tracking
         </Text>
@@ -2468,10 +2678,10 @@ export default function App() {
       </View>
       <View style={[styles.card, { backgroundColor: cardBg, borderColor }]}>
         <Text style={[styles.cardTitle, { color: textColor, marginBottom: 6 }]}>
-          4. Background Sound & Vibration Alarms
+          4. Mute-Aware Sound & Vibration Alarms
         </Text>
         <Text style={[styles.helperText, { color: subTextColor, marginBottom: 0 }]}>
-          Tubig Time schedules system-level notifications with sound and a 1-minute vibration pattern so alerts trigger every 5 minutes even when the screen is off, the app is closed, or your device is charging.
+          Tubig Time plays sound only when your phone ringer is unmuted, and switches to vibration only when your phone is muted or in silent mode.
         </Text>
       </View>
     </ScrollView>
@@ -2754,6 +2964,14 @@ export default function App() {
         </View>
       </SafeAreaView>
     </SafeAreaProvider>
+  );
+}
+
+export default function App() {
+  return (
+    <AppErrorBoundary>
+      <TubigTimeMain />
+    </AppErrorBoundary>
   );
 }
 
