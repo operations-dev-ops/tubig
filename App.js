@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Alert,
   Modal,
   Platform,
   SafeAreaView,
@@ -198,11 +197,16 @@ async function initNotificationSystem() {
   }
 }
 
-async function scheduleBackgroundHydrationAlerts(delaySeconds, buzzIntervalSec, enabled) {
+async function scheduleBackgroundHydrationAlerts(
+  delaySeconds,
+  buzzIntervalSec,
+  enabled,
+  hasDrunkToday
+) {
   if (!Notifications || Platform.OS === 'web') return;
   try {
     await Notifications.cancelAllScheduledNotificationsAsync();
-    if (!enabled) return;
+    if (!enabled || hasDrunkToday) return;
 
     const safeDelaySec = Math.max(5, Math.round(delaySeconds));
     const safeBuzzSec = Math.max(10, Math.round(buzzIntervalSec));
@@ -213,7 +217,7 @@ async function scheduleBackgroundHydrationAlerts(delaySeconds, buzzIntervalSec, 
     await Notifications.scheduleNotificationAsync({
       content: {
         title: 'Tubig Time',
-        body: 'Time to drink water! Log your cup to stop vibration reminders.',
+        body: "You haven't drunk water yet! Drink 1 cup (250 ml) to stop vibration reminders.",
         ...androidChannelProps,
       },
       trigger: {
@@ -387,6 +391,36 @@ export default function App() {
   const progressPercent = Math.round(progressRatio * 100);
   const goalCompleted = totalMlToday >= activeGoalMl && activeGoalMl > 0;
 
+  const emitNeedWaterAlert = useCallback(async () => {
+    if (hasDrunkToday || !vibrationEnabled) {
+      stopVibrationAlert();
+      return;
+    }
+
+    triggerStrongVibration({ hasDrunk: false, enabled: true });
+    alert('Need Water! You still have not drunk water today. Drink 1 cup (250 ml) now.');
+
+    if (Notifications && Platform.OS !== 'web') {
+      try {
+        const androidChannelProps =
+          Platform.OS === 'android' ? { channelId: VIBRATION_CHANNEL_ID } : {};
+        await Notifications.scheduleNotificationAsync({
+          content: {
+            title: 'Need Water!',
+            body: 'You still have not drunk water today. Drink 1 cup (250 ml) now.',
+            ...androidChannelProps,
+          },
+          trigger: {
+            seconds: 1,
+            repeats: false,
+          },
+        });
+      } catch (_err) {
+        // Silent fallback in unsupported environments
+      }
+    }
+  }, [hasDrunkToday, vibrationEnabled]);
+
   const syncToBackend = useCallback(
     async (payloadOverride = {}) => {
       try {
@@ -538,6 +572,7 @@ export default function App() {
     if (hasDrunkToday) {
       setAwaitingDrinkAlert(false);
       stopVibrationAlert();
+      clearScheduledHydrationAlerts();
     }
   }, [hasDrunkToday]);
 
@@ -551,7 +586,7 @@ export default function App() {
           if (!hasDrunkToday && vibrationEnabled) {
             setAwaitingDrinkAlert(true);
             lastEscalationFiveMinRef.current = Date.now();
-            triggerStrongVibration({ hasDrunk: false, enabled: true });
+            emitNeedWaterAlert();
           }
           return 0;
         }
@@ -560,9 +595,9 @@ export default function App() {
     }, 1000);
 
     return () => clearInterval(timer);
-  }, [pauseRemainingSec, vibrationEnabled, hasDrunkToday]);
+  }, [pauseRemainingSec, vibrationEnabled, hasDrunkToday, emitNeedWaterAlert]);
 
-  // Repeat vibration every `buzzIntervalSec` + every 5 minutes only if still not drunk
+  // Repeat vibration + alert every `buzzIntervalSec` + every 5 minutes only if still not drunk
   useEffect(() => {
     if (!vibrationEnabled || !awaitingDrinkAlert || hasDrunkToday) {
       stopVibrationAlert();
@@ -576,21 +611,21 @@ export default function App() {
         return;
       }
 
-      triggerStrongVibration({ hasDrunk: hasDrunkToday, enabled: vibrationEnabled });
+      emitNeedWaterAlert();
 
       const now = Date.now();
       if (now - lastEscalationFiveMinRef.current >= FIVE_MINUTES_MS) {
         lastEscalationFiveMinRef.current = now;
         setTimeout(() => {
           if (!hasDrunkToday && vibrationEnabled) {
-            triggerStrongVibration({ hasDrunk: hasDrunkToday, enabled: vibrationEnabled });
+            emitNeedWaterAlert();
           }
         }, 1200);
       }
     }, intervalMs);
 
     return () => clearInterval(buzzLoop);
-  }, [vibrationEnabled, awaitingDrinkAlert, buzzIntervalSec, hasDrunkToday]);
+  }, [vibrationEnabled, awaitingDrinkAlert, buzzIntervalSec, hasDrunkToday, emitNeedWaterAlert]);
 
   function openDrinkScreen() {
     setDrinkError('');
@@ -626,8 +661,10 @@ export default function App() {
       .reduce((sum, item) => sum + Number(item.amount || 0), 0);
 
     const nextPauseSec = pauseRemainingSec + addedSeconds;
+    const nextHasDrunk = nextTodayMl > 0;
 
     stopVibrationAlert();
+    clearScheduledHydrationAlerts();
     setLogs(nextLogs);
     setPauseRemainingSec(nextPauseSec);
     setAwaitingDrinkAlert(false);
@@ -636,7 +673,12 @@ export default function App() {
     setDrinkInput('');
     setScreen('home');
 
-    scheduleBackgroundHydrationAlerts(nextPauseSec, buzzIntervalSec, vibrationEnabled);
+    scheduleBackgroundHydrationAlerts(
+      nextPauseSec,
+      buzzIntervalSec,
+      vibrationEnabled,
+      nextHasDrunk
+    );
 
     syncToBackend({
       history: nextLogs,
@@ -673,7 +715,7 @@ export default function App() {
     const raw = targetInput.trim();
     const parsed = Number(raw);
     if (!raw || !Number.isFinite(parsed) || parsed <= 0) {
-      Alert.alert('Invalid Target', 'Enter a valid number of cups or ml.');
+      alert('Invalid Target: Enter a valid number of cups or ml.');
       return;
     }
 
@@ -706,11 +748,10 @@ export default function App() {
       goalChecklist: nextChecklist,
     });
 
-    Alert.alert(
-      'Target Saved',
+    alert(
       metAlready
-        ? `Saved ${cupsVal} cup target for Today. Status: Drank.`
-        : `Saved ${cupsVal} cup target for Today. Status: Not Drunk.`
+        ? `Target Saved: Saved ${cupsVal} cup target for Today. Status: Drank.`
+        : `Target Saved: Saved ${cupsVal} cup target for Today. Status: Not Drunk.`
     );
   }
 
@@ -754,6 +795,14 @@ export default function App() {
 
     if (nextTodayMl <= 0) {
       stopVibrationAlert();
+      if (vibrationEnabled && pauseRemainingSec > 0) {
+        scheduleBackgroundHydrationAlerts(
+          pauseRemainingSec,
+          buzzIntervalSec,
+          true,
+          false
+        );
+      }
     }
 
     syncToBackend({
@@ -767,25 +816,29 @@ export default function App() {
   function handleSaveBuzzInterval() {
     const parsed = Number(buzzInput.trim());
     if (!Number.isFinite(parsed) || parsed < 10) {
-      Alert.alert(
-        'Invalid Interval',
-        'Enter the interval in seconds (minimum 10s, e.g. 60s).'
+      alert(
+        'Invalid Interval: Enter the interval in seconds (minimum 10s, e.g. 60s).'
       );
       return;
     }
     const cleanSec = Math.round(parsed);
     setBuzzIntervalSec(cleanSec);
     if (vibrationEnabled && !hasDrunkToday) {
-      triggerStrongVibration({ hasDrunk: hasDrunkToday, enabled: true });
+      emitNeedWaterAlert();
       if (pauseRemainingSec > 0) {
-        scheduleBackgroundHydrationAlerts(pauseRemainingSec, cleanSec, true);
+        scheduleBackgroundHydrationAlerts(
+          pauseRemainingSec,
+          cleanSec,
+          true,
+          hasDrunkToday
+        );
       }
     }
     syncToBackend({
       vibrationIntervalSeconds: cleanSec,
       remindersEnabled: vibrationEnabled,
     });
-    Alert.alert('Saved', `Interval updated to ${cleanSec} seconds.`);
+    alert(`Saved: Interval updated to ${cleanSec} seconds.`);
   }
 
   const motivationState = useMemo(() => {
@@ -910,7 +963,7 @@ export default function App() {
               <View style={[styles.timerPill, { backgroundColor: t.dangerSoft, borderColor: t.danger }]}>
                 <AlertCircle size={16} color={t.danger} />
                 <Text style={[styles.timerPillText, { color: t.danger }]}>
-                  Haven't drunk yet! Vibrating every {buzzIntervalSec}s (escalates every 5m).
+                  Haven't drunk yet! Vibrating & alerting every {buzzIntervalSec}s (escalates every 5m).
                 </Text>
               </View>
             )}
@@ -1572,8 +1625,8 @@ export default function App() {
               <View style={{ flex: 1, paddingRight: 12 }}>
                 <Text style={[styles.cardHeading, { color: t.text }]}>Vibration Alert</Text>
                 <Text style={[styles.bodyText, { color: t.subtext, marginTop: 4 }]}>
-                  Vibrates when you haven't drunk water yet, repeats at your interval, and
-                  escalates every 5 minutes until you log water.
+                  Vibrates and shows an alert when you haven't drunk water yet, repeats at your
+                  interval, and escalates every 5 minutes until you log water.
                 </Text>
               </View>
               <Switch
@@ -1585,7 +1638,12 @@ export default function App() {
                     stopVibrationAlert();
                     clearScheduledHydrationAlerts();
                   } else if (pauseRemainingSec > 0) {
-                    scheduleBackgroundHydrationAlerts(pauseRemainingSec, buzzIntervalSec, true);
+                    scheduleBackgroundHydrationAlerts(
+                      pauseRemainingSec,
+                      buzzIntervalSec,
+                      true,
+                      hasDrunkToday
+                    );
                   }
                   syncToBackend({ remindersEnabled: val });
                 }}
@@ -1643,9 +1701,9 @@ export default function App() {
           {[
             {
               title: 'Timer & Repeat Vibration',
-              summary: 'Each 1 cup adds +20 minutes; vibrates when not drunk yet and repeats with 5m escalation.',
+              summary: 'Each 1 cup adds +20 minutes; vibrates and alerts when not drunk yet with 5m escalation.',
               detail:
-                'Logging 1 cup adds 20 minutes to the timer and stops vibration once logged. Once the timer ends and you still have not drunk water, the phone vibrates, repeats every configured interval (e.g. 60s), and escalates every 5 minutes until you log a drink.',
+                'Logging 1 cup adds 20 minutes to the timer and stops vibration once logged. Once the timer ends and you still have not drunk water, the phone vibrates and alerts you to drink water, repeats every configured interval (e.g. 60s), and escalates every 5 minutes until you log a drink.',
             },
             {
               title: 'Today Target & Past Day Checklist',
@@ -1702,7 +1760,7 @@ export default function App() {
             <Text style={[styles.cardHeading, { color: t.text }]}>Measurement & Alert Standards</Text>
             <Text style={[styles.bodyText, { color: t.subtext, marginTop: 6 }]}>
               • 1 Cup = 250 ml{'\n'}• +20 minutes pause added per 1 cup logged{'\n'}• Repeat
-              vibration interval + 5-minute escalation until next drink
+              vibration & need-water alert + 5-minute escalation until next drink
             </Text>
           </View>
         </ScrollView>
