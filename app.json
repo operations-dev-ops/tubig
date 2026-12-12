@@ -29,9 +29,7 @@
         "RECEIVE_BOOT_COMPLETED",
         "MODIFY_AUDIO_SETTINGS",
         "ACCESS_COARSE_LOCATION",
-        "ACCESS_FINE_LOCATION",
-        "android.permission.ACCESS_COARSE_LOCATION",
-        "android.permission.ACCESS_FINE_LOCATION"
+        "ACCESS_FINE_LOCATION"
       ]
     },
     "web": {
@@ -60,11 +58,12 @@
             "usesCleartextTraffic": true
           }
         }
-      ]
+      ],
+      "expo-status-bar"
     ],
     "extra": {
       "eas": {
-        "projectId": "613e1c12-99ce-41e2-a505-05302e9e328b"
+        "projectId": "8580bcd8-a549-46b5-ba77-2f9661220c6a"
       }
     }
   }
