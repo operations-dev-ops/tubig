@@ -28,14 +28,12 @@ const ALARM_VIBRATION_DURATION_MS = 60 * 1000;
 const ALARM_REPEAT_GAP_MS = 5 * 60 * 1000;
 const ALARM_CYCLE_MS = ALARM_VIBRATION_DURATION_MS + ALARM_REPEAT_GAP_MS;
 
-const ALARM_SOUND_ONLY_CHANNEL_ID = 'tubig-alarm-sound-only-v11';
-const ALARM_VIBRATE_ONLY_CHANNEL_ID = 'tubig-alarm-vibrate-only-v11';
+const ALARM_SOUND_ONLY_CHANNEL_ID = 'tubig-alarm-sound-only-v12';
+const ALARM_VIBRATE_ONLY_CHANNEL_ID = 'tubig-alarm-vibrate-only-v12';
 const ALARM_NOTIFICATION_IDS_KEY = '@tubig_alarm_notif_ids';
 const ALARM_SOUND_URL = 'https://actions.google.com/sounds/v1/alarms/alarm_clock.ogg';
 
-// Safe short repeating pattern for Android Vibration
 const SAFE_PULSE_PATTERN = [0, 700, 300];
-
 const API_BASE_URL = 'http://192.168.254.104:5000/api';
 
 class AppErrorBoundary extends React.Component {
@@ -329,46 +327,8 @@ function TubigTimeMain() {
     if (isMountedRef.current) fn();
   };
 
-  /**
-   * Checks whether the phone is currently muted / in silent or vibrate-only mode.
-   * Returns true if muted (vibrate only), false if unmuted (sound only).
-   */
   const detectDeviceMutedState = async () => {
     try {
-      // 1. Optional native system volume/ringer check if installed
-      try {
-        const SystemSetting = require('react-native-system-setting')?.default;
-        if (SystemSetting) {
-          if (typeof SystemSetting.getRingerMode === 'function') {
-            const ringerMode = await SystemSetting.getRingerMode();
-            // Android AudioManager: 0 = RINGER_MODE_SILENT, 1 = RINGER_MODE_VIBRATE, 2 = RINGER_MODE_NORMAL
-            if (ringerMode === 0 || ringerMode === 1) {
-              isDeviceMutedRef.current = true;
-              safeSetState(() => setIsDeviceMuted(true));
-              return true;
-            }
-            if (ringerMode === 2) {
-              isDeviceMutedRef.current = false;
-              safeSetState(() => setIsDeviceMuted(false));
-              return false;
-            }
-          }
-          if (typeof SystemSetting.getVolume === 'function') {
-            const ringVol = await SystemSetting.getVolume('ring');
-            const mediaVol = await SystemSetting.getVolume('music');
-            if (Number(ringVol) <= 0 || Number(mediaVol) <= 0) {
-              isDeviceMutedRef.current = true;
-              safeSetState(() => setIsDeviceMuted(true));
-              return true;
-            }
-          }
-        }
-      } catch (e) {
-        // Fallback when react-native-system-setting is not linked
-      }
-
-      // 2. Fallback: Use expo-av silent switch behavior (playsInSilentModeIOS: false)
-      // When playsInSilentModeIOS is false, the OS mutes audio automatically if hardware silent/mute is active.
       if (Audio && typeof Audio.setAudioModeAsync === 'function') {
         await Audio.setAudioModeAsync({
           allowsRecordingIOS: false,
@@ -378,10 +338,22 @@ function TubigTimeMain() {
           playThroughEarpieceAndroid: false,
         }).catch(() => {});
       }
-
       return isDeviceMutedRef.current;
     } catch (e) {
       return isDeviceMutedRef.current;
+    }
+  };
+
+  const setMuteModeManual = async (mutedVal) => {
+    const boolMuted = Boolean(mutedVal);
+    isDeviceMutedRef.current = boolMuted;
+    safeSetState(() => setIsDeviceMuted(boolMuted));
+    await AsyncStorage.setItem('@tubig_muted_mode', boolMuted ? '1' : '0').catch(() => {});
+    if (vibrationEndsAtRef.current > Date.now() && shouldAlarmRunRef.current) {
+      await triggerExclusiveAlertBurst();
+    }
+    if (shouldAlarmRunRef.current && nextVibrationAtRef.current > 0) {
+      await scheduleBackgroundAlarmBatch(nextVibrationAtRef.current);
     }
   };
 
@@ -398,23 +370,18 @@ function TubigTimeMain() {
     }
   };
 
-  /**
-   * Plays ONLY sound when device is NOT muted (ensures Vibration is cancelled).
-   */
   const startSoundOnlyAlarm = async () => {
     try {
-      // Guarantee vibration does NOT run alongside sound
       try {
         Vibration.cancel();
       } catch (e) {}
-
       await stopAlarmSound();
 
       if (Audio && typeof Audio.setAudioModeAsync === 'function') {
         await Audio.setAudioModeAsync({
           allowsRecordingIOS: false,
           staysActiveInBackground: true,
-          playsInSilentModeIOS: false, // Respect device mute switch
+          playsInSilentModeIOS: false,
           shouldDuckAndroid: false,
           playThroughEarpieceAndroid: false,
         }).catch(() => {});
@@ -437,12 +404,8 @@ function TubigTimeMain() {
     }
   };
 
-  /**
-   * Runs ONLY vibration when device IS muted (ensures Sound is stopped).
-   */
   const startVibrationOnlyAlarm = async () => {
     try {
-      // Guarantee sound does NOT run alongside vibration
       await stopAlarmSound();
       Vibration.cancel();
       Haptics.notificationAsync?.(Haptics.NotificationFeedbackType.Warning)?.catch(() => {});
@@ -452,9 +415,6 @@ function TubigTimeMain() {
     }
   };
 
-  /**
-   * Triggers either Sound ONLY (if unmuted) OR Vibration ONLY (if muted).
-   */
   const triggerExclusiveAlertBurst = async () => {
     const muted = await detectDeviceMutedState();
     if (muted) {
@@ -468,21 +428,17 @@ function TubigTimeMain() {
     try {
       if (Notifications?.setNotificationHandler) {
         Notifications.setNotificationHandler({
-          handleNotification: async () => {
-            const muted = isDeviceMutedRef.current;
-            return {
-              shouldShowAlert: true,
-              shouldShowBanner: true,
-              shouldShowList: true,
-              shouldPlaySound: !muted,
-              shouldSetBadge: false,
-            };
-          },
+          handleNotification: async () => ({
+            shouldShowAlert: true,
+            shouldShowBanner: true,
+            shouldShowList: true,
+            shouldPlaySound: !isDeviceMutedRef.current,
+            shouldSetBadge: false,
+          }),
         });
       }
 
       if (Platform.OS === 'android' && Notifications?.setNotificationChannelAsync) {
-        // Channel 1: Sound ONLY (when phone is NOT muted)
         await Notifications.setNotificationChannelAsync(ALARM_SOUND_ONLY_CHANNEL_ID, {
           name: 'Tubig Time Sound Alert (Unmuted)',
           importance: Notifications.AndroidImportance?.MAX ?? 5,
@@ -492,7 +448,6 @@ function TubigTimeMain() {
           lockscreenVisibility: Notifications.AndroidNotificationVisibility?.PUBLIC ?? 1,
         }).catch((err) => console.log('Sound channel warning:', err));
 
-        // Channel 2: Vibration ONLY (when phone IS muted)
         await Notifications.setNotificationChannelAsync(ALARM_VIBRATE_ONLY_CHANNEL_ID, {
           name: 'Tubig Time Vibration Alert (Muted)',
           importance: Notifications.AndroidImportance?.MAX ?? 5,
@@ -709,6 +664,11 @@ function TubigTimeMain() {
     isMountedRef.current = true;
     const initApp = async () => {
       try {
+        const savedMute = await AsyncStorage.getItem('@tubig_muted_mode').catch(() => null);
+        if (savedMute === '1') {
+          isDeviceMutedRef.current = true;
+          safeSetState(() => setIsDeviceMuted(true));
+        }
         await detectDeviceMutedState();
         await setupNotificationChannelAndPermissions();
         await loadSavedDataAndCheckDate();
@@ -734,12 +694,7 @@ function TubigTimeMain() {
 
     const appStateSub = AppState.addEventListener('change', async (nextState) => {
       if (nextState === 'active') {
-        const prevMuted = isDeviceMutedRef.current;
-        const currMuted = await detectDeviceMutedState();
-        // If mute state changed while burst is active, switch immediately between sound-only and vibrate-only
-        if (prevMuted !== currMuted && vibrationEndsAtRef.current > Date.now() && shouldAlarmRunRef.current) {
-          await triggerExclusiveAlertBurst();
-        }
+        await detectDeviceMutedState();
         evaluateAlarmClockTick();
       }
     });
@@ -871,7 +826,6 @@ function TubigTimeMain() {
     nextVibrationAtRef.current = vibrationEndsAtRef.current + ALARM_REPEAT_GAP_MS;
     scheduleBackgroundAlarmBatch(nextVibrationAtRef.current);
 
-    // Run Sound ONLY (if unmuted) OR Vibration ONLY (if muted)
     triggerExclusiveAlertBurst();
 
     stopVibrationTimeoutRef.current = setTimeout(() => {
@@ -1726,8 +1680,6 @@ function TubigTimeMain() {
         accentColor: '#D97706',
         bgTint: isOcean ? '#3B2308' : '#FFFBEB',
         borderTint: '#F59E0B',
-        actionLabel: null,
-        onAction: null,
       };
     }
     if (activeIntake >= activeTotalGoal) {
@@ -1742,8 +1694,6 @@ function TubigTimeMain() {
         accentColor: '#059669',
         bgTint: isOcean ? '#093830' : '#ECFDF5',
         borderTint: '#10B981',
-        actionLabel: null,
-        onAction: null,
       };
     }
     if (activeIntake <= 0) {
@@ -1755,8 +1705,6 @@ function TubigTimeMain() {
         accentColor: '#DC2626',
         bgTint: isOcean ? '#3B1219' : '#FEF2F2',
         borderTint: '#F87171',
-        actionLabel: null,
-        onAction: null,
       };
     }
     if (dailyGlasses >= 3) {
@@ -1768,8 +1716,6 @@ function TubigTimeMain() {
         accentColor: '#0D9488',
         bgTint: isOcean ? '#0B3538' : '#F0FDFA',
         borderTint: '#2DD4BF',
-        actionLabel: null,
-        onAction: null,
       };
     }
     if (dailyGlasses >= 2) {
@@ -1781,8 +1727,6 @@ function TubigTimeMain() {
         accentColor: '#0284C7',
         bgTint: isOcean ? '#0B2D3D' : '#F0F9FF',
         borderTint: '#38BDF8',
-        actionLabel: null,
-        onAction: null,
       };
     }
     return {
@@ -1793,8 +1737,6 @@ function TubigTimeMain() {
       accentColor: '#0284C7',
       bgTint: isOcean ? '#0B2D3D' : '#F0F9FF',
       borderTint: '#7DD3FC',
-      actionLabel: null,
-      onAction: null,
     };
   };
 
@@ -2011,18 +1953,6 @@ function TubigTimeMain() {
         <Text style={[styles.motivationBody, { color: subTextColor }]}>
           {bottomStatus.message}
         </Text>
-        {bottomStatus.actionLabel && bottomStatus.onAction && (
-          <TouchableOpacity
-            activeOpacity={0.85}
-            style={[
-              styles.motivationActionBtn,
-              { backgroundColor: bottomStatus.accentColor },
-            ]}
-            onPress={bottomStatus.onAction}
-          >
-            <Text style={styles.motivationActionText}>{bottomStatus.actionLabel}</Text>
-          </TouchableOpacity>
-        )}
       </View>
     </ScrollView>
   );
@@ -2585,9 +2515,57 @@ function TubigTimeMain() {
             <Text style={styles.pillToggleText}>{remindersEnabled ? 'ON' : 'OFF'}</Text>
           </TouchableOpacity>
         </View>
-        <Text style={[styles.helperText, { color: subTextColor, marginTop: 8, marginBottom: 4 }]}>
-          Active Output: {isDeviceMuted ? 'Vibration Only (Phone Muted)' : 'Sound Only (Phone Unmuted)'}
+
+        <Text style={[styles.inputLabel, { color: textColor, marginTop: 14 }]}>
+          Phone Ringer State (Sound vs. Vibration):
         </Text>
+        <View style={styles.presetRow}>
+          <TouchableOpacity
+            activeOpacity={0.85}
+            style={[
+              styles.secondaryOutlineBtn,
+              {
+                flex: 1,
+                marginRight: 6,
+                backgroundColor: !isDeviceMuted ? '#0284C7' : surfaceSoftBg,
+                borderColor: '#0284C7',
+              },
+            ]}
+            onPress={() => setMuteModeManual(false)}
+          >
+            <Text
+              style={[
+                styles.secondaryOutlineBtnText,
+                { color: !isDeviceMuted ? '#FFFFFF' : '#0284C7' },
+              ]}
+            >
+              Unmuted (Sound Only)
+            </Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            activeOpacity={0.85}
+            style={[
+              styles.secondaryOutlineBtn,
+              {
+                flex: 1,
+                marginLeft: 6,
+                backgroundColor: isDeviceMuted ? '#0D9488' : surfaceSoftBg,
+                borderColor: '#0D9488',
+              },
+            ]}
+            onPress={() => setMuteModeManual(true)}
+          >
+            <Text
+              style={[
+                styles.secondaryOutlineBtnText,
+                { color: isDeviceMuted ? '#FFFFFF' : '#0D9488' },
+              ]}
+            >
+              Muted (Vibrate Only)
+            </Text>
+          </TouchableOpacity>
+        </View>
+
         {nextAlarmTimeLabel ? (
           <View style={[styles.activeSnoozeBox, { backgroundColor: surfaceSoftBg, borderColor, marginTop: 8, marginBottom: isSnoozedNow ? 8 : 0 }]}>
             <Text style={[styles.activeSnoozeText, { color: textColor }]}>
@@ -2636,7 +2614,7 @@ function TubigTimeMain() {
         </Text>
         <Text style={[styles.helperText, { color: subTextColor, marginBottom: 0 }]}>
           • 1 Cup = 250 ml standard measurement{'\n'}
-          • Smart Exclusive Alarm: Sound only when phone is unmuted; Vibration only when phone is muted (1 minute active burst, 5 minutes interval){'\n'}
+          • Exclusive Alarm: Sound only when unmuted; Vibration only when muted (1 minute active burst, 5 minutes interval){'\n'}
           • Smart Snooze: +20 minutes pause per cup logged{'\n'}
           • Dual Target Modes: Weather Recommendation & Custom Cup Target with independent progress tracking
         </Text>
@@ -2678,10 +2656,10 @@ function TubigTimeMain() {
       </View>
       <View style={[styles.card, { backgroundColor: cardBg, borderColor }]}>
         <Text style={[styles.cardTitle, { color: textColor, marginBottom: 6 }]}>
-          4. Mute-Aware Sound & Vibration Alarms
+          4. Mute vs. Unmuted Alarm Behavior
         </Text>
         <Text style={[styles.helperText, { color: subTextColor, marginBottom: 0 }]}>
-          Tubig Time plays sound only when your phone ringer is unmuted, and switches to vibration only when your phone is muted or in silent mode.
+          Sound plays only when unmuted and vibration runs only when muted, so both never trigger at the same time.
         </Text>
       </View>
     </ScrollView>
@@ -3230,19 +3208,6 @@ const styles = StyleSheet.create({
   motivationBody: {
     fontSize: 13,
     lineHeight: 19,
-  },
-  motivationActionBtn: {
-    marginTop: 12,
-    borderRadius: 14,
-    paddingVertical: 10,
-    paddingHorizontal: 14,
-    alignItems: 'center',
-    alignSelf: 'flex-start',
-  },
-  motivationActionText: {
-    color: '#FFFFFF',
-    fontSize: 12,
-    fontWeight: '800',
   },
   screenHeaderRow: {
     flexDirection: 'row',
