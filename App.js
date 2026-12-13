@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AppState,
   Modal,
   Platform,
-  SafeAreaView,
   ScrollView,
   StyleSheet,
   Switch,
@@ -12,11 +12,13 @@ import {
   Vibration,
   View,
 } from 'react-native';
+import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
 import {
   AlertCircle,
   ArrowLeft,
   Award,
+  Bell,
   Calendar,
   CheckCircle2,
   ChevronRight,
@@ -33,28 +35,96 @@ import {
   Settings,
   Target,
   Trash2,
-  Vibrate,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react-native';
 
 let Notifications = null;
 try {
-  // Optional dependency: enables OS-scheduled alerts when app is closed in native/EAS builds
   // eslint-disable-next-line global-require
-  Notifications = require('expo-notifications');
+  const mod = require('expo-notifications');
+  Notifications = mod && mod.default ? mod.default : mod;
 } catch (_err) {
   Notifications = null;
+}
+
+let AsyncStorage = null;
+try {
+  // eslint-disable-next-line global-require
+  const mod = require('@react-native-async-storage/async-storage');
+  AsyncStorage = mod && mod.default ? mod.default : mod;
+} catch (_err) {
+  AsyncStorage = null;
+}
+
+let Location = null;
+try {
+  // eslint-disable-next-line global-require
+  const mod = require('expo-location');
+  Location = mod && mod.default ? mod.default : mod;
+} catch (_err) {
+  Location = null;
 }
 
 const CUP_ML = 250;
 const PAUSE_MINUTES_PER_CUP = 20;
 const FIVE_MINUTES_MS = 5 * 60 * 1000;
-const VIBRATION_CHANNEL_ID = 'tubig-time-vibration-v1';
-const VIBRATION_PATTERN = [0, 700, 250, 700, 250, 800];
+const VIBRATION_CHANNEL_ID = 'tubig-time-vibration-v6';
+const VIBRATION_PATTERN = [0, 800, 250, 800, 250, 900];
+const LOCAL_STATE_KEY = '@tubig_time_persisted_state_v1';
+
+const DEFAULT_LATITUDE = 6.9214;
+const DEFAULT_LONGITUDE = 122.079;
+
+const CUP_ML_REFERENCE = [
+  { cups: 1, ml: 250 },
+  { cups: 2, ml: 500 },
+  { cups: 3, ml: 750 },
+  { cups: 4, ml: 1000 },
+  { cups: 5, ml: 1250 },
+  { cups: 6, ml: 1500 },
+  { cups: 7, ml: 1750 },
+  { cups: 8, ml: 2000 },
+  { cups: 9, ml: 2250 },
+  { cups: 10, ml: 2500 },
+];
+
+const ALARM_SOUND_OPTIONS = [
+  {
+    id: 'default_alarm',
+    name: 'Classic Alarm',
+    subtitle: 'System alarm tone + synced vibration',
+    channelId: 'tubig-time-alarm-classic-v6',
+  },
+  {
+    id: 'morning_chime',
+    name: 'Morning Chime',
+    subtitle: 'Crisp wake-up alarm chime + synced vibration',
+    channelId: 'tubig-time-alarm-chime-v6',
+  },
+  {
+    id: 'urgent_bell',
+    name: 'Urgent Alarm Bell',
+    subtitle: 'High-priority repeat alarm tone + synced vibration',
+    channelId: 'tubig-time-alarm-bell-v6',
+  },
+  {
+    id: 'gentle_wake',
+    name: 'Gentle Radar',
+    subtitle: 'Steady hydration wake alert + synced vibration',
+    channelId: 'tubig-time-alarm-radar-v6',
+  },
+  {
+    id: 'silent',
+    name: 'Silent (Vibrate Only)',
+    subtitle: 'No sound, vibrates even on silent mode',
+    channelId: VIBRATION_CHANNEL_ID,
+  },
+];
 
 const API_BASE_URL =
-  process.env.EXPO_PUBLIC_API_URL ||
-  (Platform.OS === 'android' ? 'http://10.0.2.2:5000' : 'http://localhost:5000');
+  process.env.EXPO_PUBLIC_API_URL || 'https://tubig.onrender.com';
 
 const THEMES = {
   softAqua: {
@@ -101,6 +171,41 @@ const THEMES = {
   },
 };
 
+const memoryFallbackStore = {};
+
+function showAlertMessage(message) {
+  try {
+    if (typeof globalThis !== 'undefined' && typeof globalThis.alert === 'function') {
+      globalThis.alert(message);
+    }
+  } catch (_err) {
+    // Silent fallback
+  }
+}
+
+async function readLocalState(key) {
+  try {
+    if (AsyncStorage && typeof AsyncStorage.getItem === 'function') {
+      const raw = await AsyncStorage.getItem(key);
+      return raw ? JSON.parse(raw) : null;
+    }
+  } catch (_err) {
+    // Fallback to memory store
+  }
+  return memoryFallbackStore[key] || null;
+}
+
+async function writeLocalState(key, value) {
+  memoryFallbackStore[key] = value;
+  try {
+    if (AsyncStorage && typeof AsyncStorage.setItem === 'function') {
+      await AsyncStorage.setItem(key, JSON.stringify(value));
+    }
+  } catch (_err) {
+    // Silent fallback
+  }
+}
+
 function getTodayKey() {
   const now = new Date();
   const y = now.getFullYear();
@@ -133,29 +238,79 @@ function formatSecondsToClock(totalSec) {
   return `${mins}m ${String(secs).padStart(2, '0')}s`;
 }
 
+function computeRecommendedCupsFromTemp(tempC, humidityPct) {
+  const safeTemp = Number.isFinite(tempC) ? tempC : 28;
+  const safeHumidity = Number.isFinite(humidityPct) ? humidityPct : 70;
+  let cups = 8;
+  if (safeTemp >= 34) {
+    cups = 10;
+  } else if (safeTemp >= 30) {
+    cups = 9;
+  } else if (safeTemp >= 25) {
+    cups = 8;
+  } else {
+    cups = 7;
+  }
+  if (safeHumidity >= 80 && cups < 10) {
+    cups += 1;
+  }
+  return Math.min(10, Math.max(6, cups));
+}
+
+function describeWeatherFromCurrent(tempC, apparentTempC) {
+  const feels = Number.isFinite(apparentTempC) ? apparentTempC : tempC;
+  if (feels >= 33) {
+    return {
+      title: 'Hot & Humid',
+      summary: `Current ${tempC}°C.`,
+    };
+  }
+  if (feels >= 27) {
+    return {
+      title: 'Warm Breeze',
+      summary: `Current ${tempC}°C.`,
+    };
+  }
+  return {
+    title: 'Mild Weather',
+    summary: `Current ${tempC}°C.`,
+  };
+}
+
 function stopVibrationAlert() {
   if (Platform.OS === 'web') return;
   try {
-    Vibration.cancel();
+    if (Vibration && typeof Vibration.cancel === 'function') {
+      Vibration.cancel();
+    }
   } catch (_err) {
     // Silent fallback
   }
 }
 
-function triggerStrongVibration({ hasDrunk, enabled }) {
+function triggerStrongVibration({ enabled }) {
   if (Platform.OS === 'web') return;
-  // Vibrate only when user has NOT drunk yet and vibration reminders are enabled
-  if (hasDrunk || !enabled) {
-    stopVibrationAlert();
+  if (!enabled) {
     return;
   }
 
-  stopVibrationAlert();
-  if (Platform.OS === 'android') {
-    Vibration.vibrate(VIBRATION_PATTERN, false);
-  } else {
-    Vibration.vibrate([0, 600, 200, 600], false);
+  try {
+    if (Vibration && typeof Vibration.vibrate === 'function') {
+      if (Platform.OS === 'android') {
+        Vibration.vibrate(VIBRATION_PATTERN, false);
+      } else {
+        Vibration.vibrate([0, 700, 250, 700], false);
+      }
+    }
+  } catch (_err) {
+    // Silent fallback
   }
+}
+
+function getSelectedAlarmOption(soundId) {
+  return (
+    ALARM_SOUND_OPTIONS.find((item) => item.id === soundId) || ALARM_SOUND_OPTIONS[0]
+  );
 }
 
 function mapThemeModeToKey(themeMode) {
@@ -169,31 +324,83 @@ function mapKeyToThemeMode(themeKey) {
 async function initNotificationSystem() {
   if (!Notifications || Platform.OS === 'web') return;
   try {
-    Notifications.setNotificationHandler({
-      handleNotification: async () => ({
-        shouldShowBanner: true,
-        shouldShowList: true,
-        shouldPlaySound: false,
-        shouldSetBadge: false,
-      }),
-    });
+    if (typeof Notifications.setNotificationHandler === 'function') {
+      Notifications.setNotificationHandler({
+        handleNotification: async () => ({
+          shouldShowBanner: true,
+          shouldShowList: true,
+          shouldPlaySound: true,
+          shouldSetBadge: false,
+        }),
+      });
+    }
 
-    if (Platform.OS === 'android' && Notifications.AndroidImportance) {
+    if (
+      Platform.OS === 'android' &&
+      Notifications.AndroidImportance &&
+      typeof Notifications.setNotificationChannelAsync === 'function'
+    ) {
       await Notifications.setNotificationChannelAsync(VIBRATION_CHANNEL_ID, {
-        name: 'Tubig Time Vibration Reminders',
+        name: 'Tubig Time Vibration Only',
         importance: Notifications.AndroidImportance.MAX,
         vibrationPattern: VIBRATION_PATTERN,
         enableVibrate: true,
         sound: null,
       });
+
+      for (const option of ALARM_SOUND_OPTIONS) {
+        if (option.id === 'silent') continue;
+        await Notifications.setNotificationChannelAsync(option.channelId, {
+          name: `Tubig Time - ${option.name}`,
+          importance: Notifications.AndroidImportance.MAX,
+          sound: 'default',
+          vibrationPattern: VIBRATION_PATTERN,
+          enableVibrate: true,
+          audioAttributes: {
+            usage: Notifications.AndroidAudioUsage?.ALARM ?? 4,
+            contentType: Notifications.AndroidAudioContentType?.SONIFICATION ?? 4,
+          },
+        });
+      }
     }
 
-    const perms = await Notifications.getPermissionsAsync();
-    if (perms.status !== 'granted') {
-      await Notifications.requestPermissionsAsync();
+    if (
+      typeof Notifications.getPermissionsAsync === 'function' &&
+      typeof Notifications.requestPermissionsAsync === 'function'
+    ) {
+      const perms = await Notifications.getPermissionsAsync();
+      if (perms && perms.status !== 'granted') {
+        await Notifications.requestPermissionsAsync();
+      }
     }
   } catch (_err) {
-    // Fallback when running in unsupported environment (e.g. Expo Go)
+    // Fallback when running in unsupported environment
+  }
+}
+
+async function fireImmediateAlarmNotification(soundOption, isMutedMode) {
+  if (!Notifications || Platform.OS === 'web') return;
+  try {
+    if (typeof Notifications.scheduleNotificationAsync !== 'function') return;
+    const useSilentChannel = isMutedMode || soundOption.id === 'silent';
+    const targetChannelId = useSilentChannel
+      ? VIBRATION_CHANNEL_ID
+      : soundOption.channelId;
+
+    await Notifications.scheduleNotificationAsync({
+      content: {
+        title: `Tubig Time (${soundOption.name})`,
+        body: 'Need Water! Drink water or log your intake now.',
+        sound: useSilentChannel ? false : 'default',
+        ...(Platform.OS === 'android' ? { channelId: targetChannelId } : {}),
+      },
+      trigger: {
+        seconds: 1,
+        repeats: false,
+      },
+    });
+  } catch (_err) {
+    // Safe fallback if notification scheduling fails
   }
 }
 
@@ -201,23 +408,34 @@ async function scheduleBackgroundHydrationAlerts(
   delaySeconds,
   buzzIntervalSec,
   enabled,
-  hasDrunkToday
+  isGoalFull,
+  soundOption,
+  isMutedMode
 ) {
   if (!Notifications || Platform.OS === 'web') return;
   try {
-    await Notifications.cancelAllScheduledNotificationsAsync();
-    if (!enabled || hasDrunkToday) return;
+    if (typeof Notifications.cancelAllScheduledNotificationsAsync === 'function') {
+      await Notifications.cancelAllScheduledNotificationsAsync();
+    }
+    if (!enabled || isGoalFull || typeof Notifications.scheduleNotificationAsync !== 'function') {
+      return;
+    }
 
     const safeDelaySec = Math.max(5, Math.round(delaySeconds));
     const safeBuzzSec = Math.max(10, Math.round(buzzIntervalSec));
+    const useSilentChannel = isMutedMode || soundOption.id === 'silent';
+    const targetChannelId = useSilentChannel
+      ? VIBRATION_CHANNEL_ID
+      : soundOption.channelId;
 
     const androidChannelProps =
-      Platform.OS === 'android' ? { channelId: VIBRATION_CHANNEL_ID } : {};
+      Platform.OS === 'android' ? { channelId: targetChannelId } : {};
 
     await Notifications.scheduleNotificationAsync({
       content: {
-        title: 'Tubig Time',
-        body: "You haven't drunk water yet! Drink 1 cup (250 ml) to stop vibration reminders.",
+        title: `Tubig Time (${soundOption.name})`,
+        body: 'Timer finished! Drink water now even if screen is off or locked.',
+        sound: useSilentChannel ? false : 'default',
         ...androidChannelProps,
       },
       trigger: {
@@ -229,26 +447,65 @@ async function scheduleBackgroundHydrationAlerts(
     await Notifications.scheduleNotificationAsync({
       content: {
         title: 'Tubig Time Reminder',
-        body: `Still haven't drunk water. Vibrating every ${safeBuzzSec}s and escalating every 5m.`,
+        body: `Repeating every ${safeBuzzSec}s until you drink water or reach your daily target.`,
+        sound: useSilentChannel ? false : 'default',
         ...androidChannelProps,
       },
       trigger: {
-        seconds: safeDelaySec + Math.max(safeBuzzSec, 300),
+        seconds: safeDelaySec + Math.max(safeBuzzSec, 60),
         repeats: false,
       },
     });
   } catch (_err) {
-    // Fallback when scheduled notifications are unsupported in Expo Go
+    // Safe fallback
   }
 }
 
 async function clearScheduledHydrationAlerts() {
   if (!Notifications || Platform.OS === 'web') return;
   try {
-    await Notifications.cancelAllScheduledNotificationsAsync();
+    if (typeof Notifications.cancelAllScheduledNotificationsAsync === 'function') {
+      await Notifications.cancelAllScheduledNotificationsAsync();
+    }
   } catch (_err) {
     // Silent fallback
   }
+}
+
+async function fetchCurrentOpenMeteo(latitude, longitude) {
+  const url = `https://api.open-meteo.com/v1/forecast?latitude=${latitude}&longitude=${longitude}&current=temperature_2m,relative_humidity_2m,apparent_temperature&timezone=auto&_=${Date.now()}`;
+  const res = await fetch(url);
+  if (!res.ok) {
+    throw new Error('Open-Meteo request failed');
+  }
+  const json = await res.json();
+  const current = json && json.current ? json.current : null;
+  if (!current || typeof current.temperature_2m !== 'number') {
+    throw new Error('Invalid Open-Meteo current payload');
+  }
+
+  const tempC = Number(current.temperature_2m.toFixed(1));
+  const humidityPct =
+    typeof current.relative_humidity_2m === 'number'
+      ? current.relative_humidity_2m
+      : 70;
+  const apparentTempC =
+    typeof current.apparent_temperature === 'number'
+      ? current.apparent_temperature
+      : tempC;
+  const cups = computeRecommendedCupsFromTemp(tempC, humidityPct);
+  const desc = describeWeatherFromCurrent(tempC, apparentTempC);
+
+  return {
+    dateKey: getTodayKey(),
+    tempC,
+    humidityPct,
+    apparentTempC,
+    cups,
+    ml: cups * CUP_ML,
+    title: desc.title,
+    summary: desc.summary,
+  };
 }
 
 export default function App() {
@@ -257,21 +514,28 @@ export default function App() {
   const [themeKey, setThemeKey] = useState('softAqua');
   const t = THEMES[themeKey];
 
-  // Weather & Daily Target Mode
-  const weatherTempC = 28;
-  const weatherCups = 9;
-  const weatherMl = weatherCups * CUP_ML;
+  const [lockedWeather, setLockedWeather] = useState(() => ({
+    dateKey: getTodayKey(),
+    tempC: 28,
+    humidityPct: 72,
+    apparentTempC: 30,
+    cups: 8,
+    ml: 8 * CUP_ML,
+    title: 'Warm Breeze',
+    summary: 'Current 28°C.',
+  }));
 
-  // 'weather' | 'custom' | 'checklist'
+  const weatherTempC = lockedWeather.tempC;
+  const weatherCups = lockedWeather.cups;
+  const weatherMl = lockedWeather.ml;
+
   const [activeTargetMode, setActiveTargetMode] = useState('weather');
   const [customTargetCups, setCustomTargetCups] = useState(8);
 
-  // Drink Water form state
   const [drinkUnit, setDrinkUnit] = useState('cups');
   const [drinkInput, setDrinkInput] = useState('');
   const [drinkError, setDrinkError] = useState('');
 
-  // Cup Target form state
   const [targetUnit, setTargetUnit] = useState('cups');
   const [targetInput, setTargetInput] = useState('');
   const [checklistTab, setChecklistTab] = useState('all');
@@ -302,29 +566,32 @@ export default function App() {
     },
   ]);
 
-  // History logs for Today
   const [logs, setLogs] = useState([]);
   const [selectedIds, setSelectedIds] = useState([]);
   const [selectionMode, setSelectionMode] = useState(false);
 
-  // Drink Snooze / Vibration state
   const [vibrationEnabled, setVibrationEnabled] = useState(true);
+  const [selectedSoundId, setSelectedSoundId] = useState('default_alarm');
+  const [phoneMutedMode, setPhoneMutedMode] = useState(false);
   const [buzzIntervalSec, setBuzzIntervalSec] = useState(60);
   const [buzzInput, setBuzzInput] = useState('60');
   const [pauseRemainingSec, setPauseRemainingSec] = useState(0);
-  const [awaitingDrinkAlert, setAwaitingDrinkAlert] = useState(false);
+  const [awaitingDrinkAlert, setAwaitingDrinkAlert] = useState(true);
 
-  // Modals
   const [themeModalVisible, setThemeModalVisible] = useState(false);
+  const [soundModalVisible, setSoundModalVisible] = useState(false);
   const [helpModalItem, setHelpModalItem] = useState(null);
 
   const lastEscalationFiveMinRef = useRef(0);
+  const hasLoadedInitialStateRef = useRef(false);
+
+  const selectedSoundOption = useMemo(
+    () => getSelectedAlarmOption(selectedSoundId),
+    [selectedSoundId]
+  );
 
   useEffect(() => {
     initNotificationSystem();
-    return () => {
-      stopVibrationAlert();
-    };
   }, []);
 
   const todayLogs = useMemo(
@@ -391,35 +658,25 @@ export default function App() {
   const progressPercent = Math.round(progressRatio * 100);
   const goalCompleted = totalMlToday >= activeGoalMl && activeGoalMl > 0;
 
+  const shouldKeepVibrating =
+    vibrationEnabled && !goalCompleted && (!hasDrunkToday || awaitingDrinkAlert);
+
   const emitNeedWaterAlert = useCallback(async () => {
-    if (hasDrunkToday || !vibrationEnabled) {
-      stopVibrationAlert();
+    if (goalCompleted || !vibrationEnabled) {
       return;
     }
 
-    triggerStrongVibration({ hasDrunk: false, enabled: true });
-    alert('Need Water! You still have not drunk water today. Drink 1 cup (250 ml) now.');
+    const useVibrationOnly = phoneMutedMode || selectedSoundOption.id === 'silent';
 
-    if (Notifications && Platform.OS !== 'web') {
-      try {
-        const androidChannelProps =
-          Platform.OS === 'android' ? { channelId: VIBRATION_CHANNEL_ID } : {};
-        await Notifications.scheduleNotificationAsync({
-          content: {
-            title: 'Need Water!',
-            body: 'You still have not drunk water today. Drink 1 cup (250 ml) now.',
-            ...androidChannelProps,
-          },
-          trigger: {
-            seconds: 1,
-            repeats: false,
-          },
-        });
-      } catch (_err) {
-        // Silent fallback in unsupported environments
-      }
-    }
-  }, [hasDrunkToday, vibrationEnabled]);
+    triggerStrongVibration({ enabled: true });
+
+    await fireImmediateAlarmNotification(selectedSoundOption, useVibrationOnly);
+    showAlertMessage(
+      !hasDrunkToday
+        ? `Need Water! (${selectedSoundOption.name} + Vibration) Log a cup to stop vibration.`
+        : `Time to Drink! (${selectedSoundOption.name} + Vibration) Log a cup to stop vibration.`
+    );
+  }, [goalCompleted, hasDrunkToday, vibrationEnabled, phoneMutedMode, selectedSoundOption]);
 
   const syncToBackend = useCallback(
     async (payloadOverride = {}) => {
@@ -474,6 +731,7 @@ export default function App() {
               customIntake: nextCustomIntake,
               vibrationIntervalSeconds: nextBuzzSec,
               remindersEnabled: nextRemindersEnabled,
+              alarmSoundId: payloadOverride.alarmSoundId ?? selectedSoundId,
               themeMode: nextThemeMode,
               history: nextHistory,
               goalChecklist: normalizedChecklist,
@@ -492,6 +750,7 @@ export default function App() {
       customIntakeToday,
       deviceId,
       logs,
+      selectedSoundId,
       themeKey,
       totalMlToday,
       vibrationEnabled,
@@ -499,91 +758,244 @@ export default function App() {
     ]
   );
 
-  // Fetch saved state from MongoDB backend on mount
+  useEffect(() => {
+    if (!hasLoadedInitialStateRef.current) return;
+    writeLocalState(LOCAL_STATE_KEY, {
+      screen,
+      themeKey,
+      lockedWeather,
+      activeTargetMode,
+      customTargetCups,
+      checklistItems,
+      logs,
+      vibrationEnabled,
+      selectedSoundId,
+      phoneMutedMode,
+      buzzIntervalSec,
+      pauseRemainingSec,
+      awaitingDrinkAlert,
+      savedAt: Date.now(),
+    });
+  }, [
+    screen,
+    themeKey,
+    lockedWeather,
+    activeTargetMode,
+    customTargetCups,
+    checklistItems,
+    logs,
+    vibrationEnabled,
+    selectedSoundId,
+    phoneMutedMode,
+    buzzIntervalSec,
+    pauseRemainingSec,
+    awaitingDrinkAlert,
+  ]);
+
   useEffect(() => {
     let active = true;
 
-    async function loadFromBackend() {
-      try {
-        const res = await fetch(
-          `${API_BASE_URL}/api/hydration/${encodeURIComponent(deviceId)}`
-        );
-        if (!res.ok) return;
-        const data = await res.json();
-        if (!active || !data) return;
+    async function hydrateAndFetchWeather() {
+      const currentDay = getTodayKey();
+      const localSaved = await readLocalState(LOCAL_STATE_KEY);
 
-        if (typeof data.themeMode === 'string') {
-          setThemeKey(mapThemeModeToKey(data.themeMode));
+      let resolvedWeather = null;
+      if (localSaved) {
+        if (localSaved.themeKey && THEMES[localSaved.themeKey]) {
+          setThemeKey(localSaved.themeKey);
         }
-        if (typeof data.vibrationIntervalSeconds === 'number') {
-          setBuzzIntervalSec(data.vibrationIntervalSeconds);
-          setBuzzInput(String(data.vibrationIntervalSeconds));
+        if (localSaved.selectedSoundId) {
+          setSelectedSoundId(localSaved.selectedSoundId);
         }
-        if (typeof data.remindersEnabled === 'boolean') {
-          setVibrationEnabled(data.remindersEnabled);
+        if (typeof localSaved.phoneMutedMode === 'boolean') {
+          setPhoneMutedMode(localSaved.phoneMutedMode);
+        }
+        if (typeof localSaved.buzzIntervalSec === 'number') {
+          setBuzzIntervalSec(localSaved.buzzIntervalSec);
+          setBuzzInput(String(localSaved.buzzIntervalSec));
+        }
+        if (typeof localSaved.vibrationEnabled === 'boolean') {
+          setVibrationEnabled(localSaved.vibrationEnabled);
+        }
+        if (localSaved.activeTargetMode) {
+          setActiveTargetMode(localSaved.activeTargetMode);
+        }
+        if (typeof localSaved.customTargetCups === 'number') {
+          setCustomTargetCups(localSaved.customTargetCups);
+        }
+        if (Array.isArray(localSaved.logs)) {
+          setLogs(localSaved.logs);
+        }
+        if (Array.isArray(localSaved.checklistItems) && localSaved.checklistItems.length > 0) {
+          setChecklistItems(localSaved.checklistItems);
+        }
+        if (typeof localSaved.pauseRemainingSec === 'number') {
+          const elapsedSec = localSaved.savedAt
+            ? Math.floor((Date.now() - Number(localSaved.savedAt)) / 1000)
+            : 0;
+          const remainingAfterElapsed = Math.max(
+            0,
+            Number(localSaved.pauseRemainingSec) - elapsedSec
+          );
+          setPauseRemainingSec(remainingAfterElapsed);
+          if (
+            localSaved.pauseRemainingSec > 0 &&
+            remainingAfterElapsed === 0 &&
+            localSaved.vibrationEnabled !== false
+          ) {
+            setAwaitingDrinkAlert(true);
+          } else if (typeof localSaved.awaitingDrinkAlert === 'boolean') {
+            setAwaitingDrinkAlert(localSaved.awaitingDrinkAlert);
+          }
         }
         if (
-          data.activeTargetMode === 'weather' ||
-          data.activeTargetMode === 'custom' ||
-          data.activeTargetMode === 'checklist'
+          localSaved.lockedWeather &&
+          localSaved.lockedWeather.dateKey === currentDay &&
+          typeof localSaved.lockedWeather.tempC === 'number'
         ) {
-          setActiveTargetMode(data.activeTargetMode);
-        } else if (typeof data.isCustomGoalActive === 'boolean') {
-          setActiveTargetMode(data.isCustomGoalActive ? 'custom' : 'weather');
+          const cleanSummary = `Current ${localSaved.lockedWeather.tempC}°C.`;
+          const normalizedWeather = {
+            ...localSaved.lockedWeather,
+            summary: cleanSummary,
+          };
+          resolvedWeather = normalizedWeather;
+          setLockedWeather(normalizedWeather);
         }
-        if (typeof data.dailyGoal === 'number' && data.dailyGoal > 0) {
-          setCustomTargetCups(Math.max(1, Math.round(data.dailyGoal / CUP_ML)));
+      }
+
+      if (!resolvedWeather && typeof fetch === 'function') {
+        let lat = DEFAULT_LATITUDE;
+        let lon = DEFAULT_LONGITUDE;
+        try {
+          if (Location && typeof Location.requestForegroundPermissionsAsync === 'function') {
+            const perm = await Location.requestForegroundPermissionsAsync();
+            if (
+              perm &&
+              perm.status === 'granted' &&
+              typeof Location.getCurrentPositionAsync === 'function'
+            ) {
+              const pos = await Location.getCurrentPositionAsync({});
+              if (pos && pos.coords) {
+                lat = pos.coords.latitude;
+                lon = pos.coords.longitude;
+              }
+            }
+          }
+        } catch (_locErr) {
+          // Use default coordinates
         }
-        if (Array.isArray(data.history)) {
-          setLogs(data.history);
+
+        try {
+          const fetchedWeather = await fetchCurrentOpenMeteo(lat, lon);
+          if (active) {
+            setLockedWeather(fetchedWeather);
+          }
+        } catch (_wErr) {
+          // Keep default locked weather if offline
         }
-        if (Array.isArray(data.goalChecklist) && data.goalChecklist.length > 0) {
-          const currentDay = getTodayKey();
-          const mapped = data.goalChecklist.map((item, idx) => {
-            const itemDateKey =
-              item.dateKey || (item.targetDate === 'Today' ? currentDay : getYesterdayKey());
-            const isPast = itemDateKey !== currentDay;
-            return {
-              id: item.id || `chk-cloud-${idx}`,
-              label: item.label || 'Hydration target',
-              targetMl: Number(item.targetMl || CUP_ML),
-              targetDate: isPast ? item.targetDate || itemDateKey : 'Today',
-              dateKey: itemDateKey,
-              createdAt: Number(item.createdAt || Date.now() - idx * 1000),
-              status: item.status === 'Drank' && !isPast ? 'Drank' : 'Not Drunk',
-              isPastLocked: isPast,
-            };
-          });
-          setChecklistItems(mapped);
+      }
+
+      try {
+        if (typeof fetch === 'function') {
+          const res = await fetch(
+            `${API_BASE_URL}/api/hydration/${encodeURIComponent(deviceId)}`
+          );
+          if (res && res.ok) {
+            const data = await res.json();
+            if (active && data) {
+              if (!localSaved?.themeKey && typeof data.themeMode === 'string') {
+                setThemeKey(mapThemeModeToKey(data.themeMode));
+              }
+              if (
+                (!Array.isArray(localSaved?.logs) || localSaved.logs.length === 0) &&
+                Array.isArray(data.history) &&
+                data.history.length > 0
+              ) {
+                setLogs(data.history);
+              }
+              if (
+                (!Array.isArray(localSaved?.checklistItems) ||
+                  localSaved.checklistItems.length === 0) &&
+                Array.isArray(data.goalChecklist) &&
+                data.goalChecklist.length > 0
+              ) {
+                setChecklistItems(data.goalChecklist);
+              }
+            }
+          }
         }
-      } catch (_err) {
+      } catch (_apiErr) {
         // Silent fallback
+      }
+
+      if (active) {
+        hasLoadedInitialStateRef.current = true;
       }
     }
 
-    loadFromBackend();
+    hydrateAndFetchWeather();
     return () => {
       active = false;
     };
   }, [deviceId]);
 
-  // Stop vibration immediately if user has already drunk water
   useEffect(() => {
-    if (hasDrunkToday) {
+    if (goalCompleted) {
+      setPauseRemainingSec(0);
       setAwaitingDrinkAlert(false);
       stopVibrationAlert();
       clearScheduledHydrationAlerts();
     }
-  }, [hasDrunkToday]);
+  }, [goalCompleted]);
 
-  // Countdown tick for active pause timer
   useEffect(() => {
-    if (pauseRemainingSec <= 0) return;
+    if (!AppState || typeof AppState.addEventListener !== 'function') return undefined;
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'background' || nextState === 'inactive') {
+        if (vibrationEnabled && !goalCompleted) {
+          const delaySec = pauseRemainingSec > 0 ? pauseRemainingSec : 5;
+          scheduleBackgroundHydrationAlerts(
+            delaySec,
+            buzzIntervalSec,
+            true,
+            goalCompleted,
+            selectedSoundOption,
+            phoneMutedMode
+          );
+          if (!hasDrunkToday || awaitingDrinkAlert) {
+            triggerStrongVibration({ enabled: true });
+          }
+        }
+      } else if (nextState === 'active') {
+        if (shouldKeepVibrating) {
+          triggerStrongVibration({ enabled: true });
+        }
+      }
+    });
+    return () => {
+      if (sub && typeof sub.remove === 'function') {
+        sub.remove();
+      }
+    };
+  }, [
+    vibrationEnabled,
+    goalCompleted,
+    pauseRemainingSec,
+    buzzIntervalSec,
+    selectedSoundOption,
+    phoneMutedMode,
+    hasDrunkToday,
+    awaitingDrinkAlert,
+    shouldKeepVibrating,
+  ]);
+
+  useEffect(() => {
+    if (pauseRemainingSec <= 0 || goalCompleted) return;
 
     const timer = setInterval(() => {
       setPauseRemainingSec((prev) => {
         if (prev <= 1) {
-          if (!hasDrunkToday && vibrationEnabled) {
+          if (!goalCompleted && vibrationEnabled) {
             setAwaitingDrinkAlert(true);
             lastEscalationFiveMinRef.current = Date.now();
             emitNeedWaterAlert();
@@ -595,37 +1007,36 @@ export default function App() {
     }, 1000);
 
     return () => clearInterval(timer);
-  }, [pauseRemainingSec, vibrationEnabled, hasDrunkToday, emitNeedWaterAlert]);
+  }, [pauseRemainingSec, goalCompleted, vibrationEnabled, emitNeedWaterAlert]);
 
-  // Repeat vibration + alert every `buzzIntervalSec` + every 5 minutes only if still not drunk
   useEffect(() => {
-    if (!vibrationEnabled || !awaitingDrinkAlert || hasDrunkToday) {
-      stopVibrationAlert();
+    if (!shouldKeepVibrating) {
       return;
     }
 
+    triggerStrongVibration({ enabled: true });
+
     const intervalMs = Math.max(10, buzzIntervalSec) * 1000;
     const buzzLoop = setInterval(() => {
-      if (hasDrunkToday || !vibrationEnabled) {
-        stopVibrationAlert();
+      if (goalCompleted || !vibrationEnabled) {
         return;
       }
 
-      emitNeedWaterAlert();
+      triggerStrongVibration({ enabled: true });
 
       const now = Date.now();
       if (now - lastEscalationFiveMinRef.current >= FIVE_MINUTES_MS) {
         lastEscalationFiveMinRef.current = now;
         setTimeout(() => {
-          if (!hasDrunkToday && vibrationEnabled) {
-            emitNeedWaterAlert();
+          if (!goalCompleted && vibrationEnabled && shouldKeepVibrating) {
+            triggerStrongVibration({ enabled: true });
           }
         }, 1200);
       }
     }, intervalMs);
 
     return () => clearInterval(buzzLoop);
-  }, [vibrationEnabled, awaitingDrinkAlert, buzzIntervalSec, hasDrunkToday, emitNeedWaterAlert]);
+  }, [shouldKeepVibrating, buzzIntervalSec, goalCompleted, vibrationEnabled]);
 
   function openDrinkScreen() {
     setDrinkError('');
@@ -634,21 +1045,35 @@ export default function App() {
   }
 
   function addWaterLog(amountCups) {
+    if (goalCompleted) {
+      showAlertMessage('Target Reached: Cups Drunk has already reached the daily limit.');
+      return;
+    }
+
     if (!Number.isFinite(amountCups) || amountCups <= 0) {
       setDrinkError('Enter a valid positive number.');
       return;
     }
 
+    const remainingMlAllowed = Math.max(0, activeGoalMl - totalMlToday);
+    const requestedMl = Math.round(amountCups * CUP_ML);
+    const addedMl = Math.min(requestedMl, remainingMlAllowed);
+
+    if (addedMl <= 0) {
+      showAlertMessage('Target Reached: You have already reached your Cups Drunk limit.');
+      return;
+    }
+
+    const effectiveCups = Number((addedMl / CUP_ML).toFixed(2));
     const now = new Date();
-    const addedMl = Math.round(amountCups * CUP_ML);
-    const addedSeconds = Math.round(amountCups * PAUSE_MINUTES_PER_CUP * 60);
+    const addedSeconds = Math.round(effectiveCups * PAUSE_MINUTES_PER_CUP * 60);
     const mode = activeTargetMode === 'weather' ? 'weather' : 'custom';
 
     const newEntry = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       timestamp: now.getTime(),
       amount: addedMl,
-      cups: amountCups,
+      cups: effectiveCups,
       mode,
       time: formatTimeLabel(now),
       date: formatDateLabel(now),
@@ -660,8 +1085,8 @@ export default function App() {
       .filter((item) => item.dateKey === getTodayKey())
       .reduce((sum, item) => sum + Number(item.amount || 0), 0);
 
-    const nextPauseSec = pauseRemainingSec + addedSeconds;
-    const nextHasDrunk = nextTodayMl > 0;
+    const reachedGoalNow = nextTodayMl >= activeGoalMl;
+    const nextPauseSec = reachedGoalNow ? 0 : pauseRemainingSec + addedSeconds;
 
     stopVibrationAlert();
     clearScheduledHydrationAlerts();
@@ -673,12 +1098,16 @@ export default function App() {
     setDrinkInput('');
     setScreen('home');
 
-    scheduleBackgroundHydrationAlerts(
-      nextPauseSec,
-      buzzIntervalSec,
-      vibrationEnabled,
-      nextHasDrunk
-    );
+    if (!reachedGoalNow && vibrationEnabled) {
+      scheduleBackgroundHydrationAlerts(
+        nextPauseSec,
+        buzzIntervalSec,
+        true,
+        false,
+        selectedSoundOption,
+        phoneMutedMode
+      );
+    }
 
     syncToBackend({
       history: nextLogs,
@@ -691,6 +1120,10 @@ export default function App() {
   }
 
   function handleSaveCustomDrink() {
+    if (goalCompleted) {
+      setDrinkError('Daily Cups Drunk limit has already been reached.');
+      return;
+    }
     const raw = drinkInput.trim();
     if (!raw) {
       setDrinkError('Please enter a water amount first.');
@@ -712,10 +1145,17 @@ export default function App() {
   }
 
   function handleSaveTarget() {
+    if (goalCompleted) {
+      showAlertMessage(
+        'Limit Reached: Cups Drunk is already full/reached. You cannot add another target right now.'
+      );
+      return;
+    }
+
     const raw = targetInput.trim();
     const parsed = Number(raw);
     if (!raw || !Number.isFinite(parsed) || parsed <= 0) {
-      alert('Invalid Target: Enter a valid number of cups or ml.');
+      showAlertMessage('Invalid Target: Enter a valid number of cups or ml.');
       return;
     }
 
@@ -726,6 +1166,7 @@ export default function App() {
     const metAlready = totalMlToday >= targetMlVal;
 
     setCustomTargetCups(cupsVal);
+    setActiveTargetMode('checklist');
 
     const newTask = {
       id: `chk-${Date.now()}`,
@@ -744,14 +1185,14 @@ export default function App() {
 
     syncToBackend({
       dailyGoal: targetMlVal,
-      isCustomGoalActive: activeTargetMode !== 'weather',
+      isCustomGoalActive: true,
       goalChecklist: nextChecklist,
     });
 
-    alert(
-      metAlready
-        ? `Target Saved: Saved ${cupsVal} cup target for Today. Status: Drank.`
-        : `Target Saved: Saved ${cupsVal} cup target for Today. Status: Not Drunk.`
+    showAlertMessage(
+      `Target Updated: Checklist target is now ${cupsVal} ${
+        cupsVal === 1 ? 'cup' : 'cups'
+      } (${targetMlVal} ml) for Today.`
     );
   }
 
@@ -776,6 +1217,15 @@ export default function App() {
 
   function handleDeleteSelectedLogs() {
     if (selectedIds.length === 0) return;
+
+    const deletedEntries = logs.filter((item) => selectedIds.includes(item.id));
+    const deletedSeconds = deletedEntries.reduce((sum, item) => {
+      const mlVal = Number(item.amount || 0);
+      const cupsVal =
+        typeof item.cups === 'number' && item.cups > 0 ? item.cups : mlVal / CUP_ML;
+      return sum + Math.round(cupsVal * PAUSE_MINUTES_PER_CUP * 60);
+    }, 0);
+
     const nextLogs = logs.filter((item) => !selectedIds.includes(item.id));
     const nextTodayLogs = nextLogs.filter((item) => item.dateKey === getTodayKey());
     const nextTodayMl = nextTodayLogs.reduce(
@@ -789,20 +1239,30 @@ export default function App() {
       .filter((item) => item.mode === 'custom')
       .reduce((sum, item) => sum + Number(item.amount || 0), 0);
 
+    const nextPauseSec = Math.max(0, pauseRemainingSec - deletedSeconds);
+
     setLogs(nextLogs);
     setSelectedIds([]);
     setSelectionMode(false);
+    setPauseRemainingSec(nextPauseSec);
 
-    if (nextTodayMl <= 0) {
+    const stillGoalFull = nextTodayMl >= activeGoalMl && activeGoalMl > 0;
+
+    if (!stillGoalFull && vibrationEnabled && nextPauseSec === 0) {
+      setAwaitingDrinkAlert(true);
+      triggerStrongVibration({ enabled: true });
+    } else if (!stillGoalFull && vibrationEnabled && nextPauseSec > 0) {
+      scheduleBackgroundHydrationAlerts(
+        nextPauseSec,
+        buzzIntervalSec,
+        true,
+        false,
+        selectedSoundOption,
+        phoneMutedMode
+      );
+    } else if (stillGoalFull) {
       stopVibrationAlert();
-      if (vibrationEnabled && pauseRemainingSec > 0) {
-        scheduleBackgroundHydrationAlerts(
-          pauseRemainingSec,
-          buzzIntervalSec,
-          true,
-          false
-        );
-      }
+      clearScheduledHydrationAlerts();
     }
 
     syncToBackend({
@@ -816,37 +1276,65 @@ export default function App() {
   function handleSaveBuzzInterval() {
     const parsed = Number(buzzInput.trim());
     if (!Number.isFinite(parsed) || parsed < 10) {
-      alert(
+      showAlertMessage(
         'Invalid Interval: Enter the interval in seconds (minimum 10s, e.g. 60s).'
       );
       return;
     }
     const cleanSec = Math.round(parsed);
     setBuzzIntervalSec(cleanSec);
-    if (vibrationEnabled && !hasDrunkToday) {
+    if (vibrationEnabled && !goalCompleted) {
       emitNeedWaterAlert();
       if (pauseRemainingSec > 0) {
         scheduleBackgroundHydrationAlerts(
           pauseRemainingSec,
           cleanSec,
           true,
-          hasDrunkToday
+          false,
+          selectedSoundOption,
+          phoneMutedMode
         );
       }
     }
     syncToBackend({
       vibrationIntervalSeconds: cleanSec,
       remindersEnabled: vibrationEnabled,
+      alarmSoundId: selectedSoundId,
     });
-    alert(`Saved: Interval updated to ${cleanSec} seconds.`);
+    showAlertMessage(`Saved: Interval updated to ${cleanSec} seconds.`);
+  }
+
+  async function handleSelectAlarmSound(option) {
+    setSelectedSoundId(option.id);
+    setSoundModalVisible(false);
+
+    if (vibrationEnabled && !goalCompleted) {
+      triggerStrongVibration({ enabled: true });
+    }
+    if (option.id !== 'silent') {
+      await fireImmediateAlarmNotification(option, false);
+    }
+
+    if (vibrationEnabled && pauseRemainingSec > 0 && !goalCompleted) {
+      scheduleBackgroundHydrationAlerts(
+        pauseRemainingSec,
+        buzzIntervalSec,
+        true,
+        false,
+        option,
+        phoneMutedMode
+      );
+    }
+
+    syncToBackend({ alarmSoundId: option.id });
   }
 
   const motivationState = useMemo(() => {
     if (goalCompleted) {
       return {
-        badge: 'GOAL REACHED',
+        badge: 'GOAL FULL / REACHED',
         title: 'Great job! You reached your daily water goal.',
-        body: `You completed ${activeGoalCups} cups (${activeGoalMl} ml) for Today.`,
+        body: `You completed ${activeGoalCups} cups (${activeGoalMl} ml) for Today. Timer stopped and further additions are locked.`,
         tone: 'success',
       };
     }
@@ -854,7 +1342,7 @@ export default function App() {
       return {
         badge: 'NOT DRUNK YET',
         title: 'You have not drunk any water today.',
-        body: 'Drink at least 1 cup (250 ml) to start your progress and stop repeat alerts.',
+        body: 'Drink water to start your progress. Vibration continues until you log a cup.',
         tone: 'danger',
       };
     }
@@ -922,995 +1410,1183 @@ export default function App() {
       : t.primary;
 
   return (
-    <SafeAreaView style={[styles.root, { backgroundColor: t.bg }]}>
-      <StatusBar style={themeKey === 'deepOcean' ? 'light' : 'dark'} />
+    <SafeAreaProvider>
+      <SafeAreaView
+        style={[styles.root, { backgroundColor: t.bg }]}
+        edges={['top', 'bottom']}
+      >
+        <StatusBar style={themeKey === 'deepOcean' ? 'light' : 'dark'} />
 
-      {screen === 'home' && (
-        <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
-          <View style={styles.topHeader}>
-            <View>
-              <Text style={[styles.appTitle, { color: t.text }]}>TUBIG TIME</Text>
-              <Text style={[styles.appSubtitle, { color: t.subtext }]}>
-                Stay cool, drink your cups
-              </Text>
-            </View>
-          </View>
-
-          <View style={[styles.card, { backgroundColor: t.surface, borderColor: t.border }]}>
-            <View style={styles.rowBetween}>
-              <View style={styles.rowGap}>
-                <CloudSun size={20} color={t.primary} />
-                <Text style={[styles.sectionEyebrow, { color: t.subtext }]}>DAILY WEATHER</Text>
-              </View>
-              <Text style={[styles.tempText, { color: t.primary }]}>{weatherTempC}°C</Text>
-            </View>
-
-            <Text style={[styles.weatherTitle, { color: t.text }]}>Warm Breeze</Text>
-            <Text style={[styles.bodyText, { color: t.subtext }]}>
-              Warm today ({weatherTempC}°C): {weatherCups} cups ({weatherMl} ml) recommended.
-            </Text>
-
-            {pauseRemainingSec > 0 && (
-              <View style={[styles.timerPill, { backgroundColor: t.primarySoft, borderColor: t.border }]}>
-                <Vibrate size={16} color={t.primary} />
-                <Text style={[styles.timerPillText, { color: t.text }]}>
-                  Next reminder in {formatSecondsToClock(pauseRemainingSec)}
+        {screen === 'home' && (
+          <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
+            <View style={styles.topHeader}>
+              <View>
+                <Text style={[styles.appTitle, { color: t.text }]}>TUBIG TIME</Text>
+                <Text style={[styles.appSubtitle, { color: t.subtext }]}>
+                  Stay cool, drink your cups
                 </Text>
               </View>
-            )}
+            </View>
 
-            {awaitingDrinkAlert && !hasDrunkToday && (
-              <View style={[styles.timerPill, { backgroundColor: t.dangerSoft, borderColor: t.danger }]}>
-                <AlertCircle size={16} color={t.danger} />
-                <Text style={[styles.timerPillText, { color: t.danger }]}>
-                  Haven't drunk yet! Vibrating & alerting every {buzzIntervalSec}s (escalates every 5m).
-                </Text>
+            <View style={[styles.card, { backgroundColor: t.surface, borderColor: t.border }]}>
+              <View style={styles.rowBetween}>
+                <View style={styles.rowGap}>
+                  <CloudSun size={20} color={t.primary} />
+                  <Text style={[styles.sectionEyebrow, { color: t.subtext }]}>
+                    CURRENT WEATHER (LOCKED TODAY)
+                  </Text>
+                </View>
+                <Text style={[styles.tempText, { color: t.primary }]}>{weatherTempC}°C</Text>
               </View>
-            )}
-          </View>
 
-          <View style={styles.actionRow}>
-            <TouchableOpacity
-              style={[styles.actionTile, { backgroundColor: t.primary }]}
-              onPress={openDrinkScreen}
-              activeOpacity={0.85}
-            >
-              <Droplets size={24} color="#FFFFFF" />
-              <Text style={styles.actionTileTitle}>Drink Water</Text>
-              <Text style={styles.actionTileSub}>+20m pause per cup</Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={[
-                styles.actionTile,
-                { backgroundColor: t.surface, borderColor: t.border, borderWidth: 1 },
-              ]}
-              onPress={() => setScreen('target')}
-              activeOpacity={0.85}
-            >
-              <Target size={24} color={t.primary} />
-              <Text style={[styles.actionTileDarkTitle, { color: t.text }]}>Cup Target</Text>
-              <Text style={[styles.actionTileDarkSub, { color: t.subtext }]}>
-                Target & daily checklist
+              <Text style={[styles.weatherTitle, { color: t.text }]}>{lockedWeather.title}</Text>
+              <Text style={[styles.bodyText, { color: t.subtext }]}>
+                {lockedWeather.summary} Recommended: {weatherCups} cups ({weatherMl} ml).
               </Text>
-            </TouchableOpacity>
-          </View>
 
-          <View style={[styles.card, { backgroundColor: t.surface, borderColor: t.border }]}>
-            <View style={styles.rowBetween}>
-              <View style={styles.rowGap}>
-                <Calendar size={18} color={t.primary} />
-                <Text style={[styles.cardHeading, { color: t.text }]}>Today</Text>
-              </View>
-              <TouchableOpacity onPress={() => setScreen('history')} style={styles.rowGapSmall}>
-                <History size={16} color={t.primary} />
-                <Text style={[styles.linkText, { color: t.primary }]}>History</Text>
+              {pauseRemainingSec > 0 && !goalCompleted && (
+                <View style={[styles.timerPill, { backgroundColor: t.primarySoft, borderColor: t.border }]}>
+                  <Bell size={16} color={t.primary} />
+                  <Text style={[styles.timerPillText, { color: t.text }]}>
+                    Next reminder in {formatSecondsToClock(pauseRemainingSec)} ({selectedSoundOption.name})
+                  </Text>
+                </View>
+              )}
+
+              {shouldKeepVibrating && (
+                <View style={[styles.timerPill, { backgroundColor: t.dangerSoft, borderColor: t.danger }]}>
+                  <AlertCircle size={16} color={t.danger} />
+                  <Text style={[styles.timerPillText, { color: t.danger }]}>
+                    {!hasDrunkToday ? "Haven't drunk yet! " : 'Drink reminder active! '}
+                    Vibrating + {selectedSoundOption.name} until you entry a cup.
+                  </Text>
+                </View>
+              )}
+            </View>
+
+            <View style={styles.actionRow}>
+              <TouchableOpacity
+                style={[
+                  styles.actionTile,
+                  { backgroundColor: goalCompleted ? t.success : t.primary },
+                ]}
+                onPress={openDrinkScreen}
+                activeOpacity={0.85}
+              >
+                <Droplets size={24} color="#FFFFFF" />
+                <Text style={styles.actionTileTitle}>
+                  {goalCompleted ? 'Goal Full' : 'Drink Water'}
+                </Text>
+                <Text style={styles.actionTileSub}>
+                  {goalCompleted ? 'Limit reached' : '+20m pause per cup'}
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={[
+                  styles.actionTile,
+                  { backgroundColor: t.surface, borderColor: t.border, borderWidth: 1 },
+                ]}
+                onPress={() => setScreen('target')}
+                activeOpacity={0.85}
+              >
+                <Target size={24} color={t.primary} />
+                <Text style={[styles.actionTileDarkTitle, { color: t.text }]}>Cup Target</Text>
+                <Text style={[styles.actionTileDarkSub, { color: t.subtext }]}>
+                  Target & daily checklist
+                </Text>
               </TouchableOpacity>
             </View>
 
-            <View style={[styles.progressMetaRow, { marginTop: 12 }]}>
-              <View style={styles.rowGap}>
-                <Text style={[styles.statLabel, { color: t.text }]}>Cups Drunk</Text>
-                <View style={[styles.modeBadge, { backgroundColor: t.primarySoft }]}>
-                  <Text style={[styles.modeBadgeText, { color: t.primary }]}>{activeModeLabel}</Text>
+            <View style={[styles.card, { backgroundColor: t.surface, borderColor: t.border }]}>
+              <View style={styles.rowBetween}>
+                <View style={styles.rowGap}>
+                  <Calendar size={18} color={t.primary} />
+                  <Text style={[styles.cardHeading, { color: t.text }]}>Today</Text>
                 </View>
+                <TouchableOpacity onPress={() => setScreen('history')} style={styles.rowGapSmall}>
+                  <History size={16} color={t.primary} />
+                  <Text style={[styles.linkText, { color: t.primary }]}>History</Text>
+                </TouchableOpacity>
               </View>
-              <Text style={[styles.percentText, { color: t.primary }]}>{progressPercent}%</Text>
-            </View>
 
-            <Text style={[styles.bigStat, { color: t.text }]}>
-              {cupsDrunkToday}{' '}
-              <Text style={[styles.bigStatSub, { color: t.subtext }]}>
-                / {activeGoalCups} cups ({totalMlToday} ml / {activeGoalMl} ml)
+              <View style={[styles.progressMetaRow, { marginTop: 12 }]}>
+                <View style={styles.rowGap}>
+                  <Text style={[styles.statLabel, { color: t.text }]}>Cups Drunk</Text>
+                  <View style={[styles.modeBadge, { backgroundColor: t.primarySoft }]}>
+                    <Text style={[styles.modeBadgeText, { color: t.primary }]}>{activeModeLabel}</Text>
+                  </View>
+                </View>
+                <Text style={[styles.percentText, { color: t.primary }]}>{progressPercent}%</Text>
+              </View>
+
+              <Text style={[styles.bigStat, { color: t.text }]}>
+                {cupsDrunkToday}{' '}
+                <Text style={[styles.bigStatSub, { color: t.subtext }]}>
+                  / {activeGoalCups} cups ({totalMlToday} ml / {activeGoalMl} ml)
+                </Text>
               </Text>
-            </Text>
 
-            <View style={[styles.progressTrack, { backgroundColor: t.surfaceAlt }]}>
+              <View style={[styles.progressTrack, { backgroundColor: t.surfaceAlt }]}>
+                <View
+                  style={[
+                    styles.progressFill,
+                    {
+                      width: `${progressPercent}%`,
+                      backgroundColor: goalCompleted ? t.success : t.primary,
+                    },
+                  ]}
+                />
+              </View>
+
               <View
                 style={[
-                  styles.progressFill,
-                  {
-                    width: `${progressPercent}%`,
-                    backgroundColor: goalCompleted ? t.success : t.primary,
-                  },
+                  styles.motivationBox,
+                  { backgroundColor: motivationBg, borderColor: motivationBorder },
                 ]}
-              />
+              >
+                <View style={styles.rowGap}>
+                  {goalCompleted ? (
+                    <Award size={18} color={motivationColor} />
+                  ) : (
+                    <Flame size={18} color={motivationColor} />
+                  )}
+                  <Text style={[styles.motivationBadge, { color: motivationColor }]}>
+                    {motivationState.badge}
+                  </Text>
+                </View>
+                <Text style={[styles.motivationTitle, { color: t.text }]}>{motivationState.title}</Text>
+                <Text style={[styles.bodyText, { color: t.subtext }]}>{motivationState.body}</Text>
+              </View>
+            </View>
+          </ScrollView>
+        )}
+
+        {screen === 'drink' && (
+          <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
+            <View style={styles.subHeader}>
+              <TouchableOpacity
+                onPress={() => setScreen('home')}
+                style={[styles.iconBtn, { backgroundColor: t.surface, borderColor: t.border }]}
+                accessibilityLabel="Back"
+              >
+                <ArrowLeft size={20} color={t.text} />
+              </TouchableOpacity>
+              <Text style={[styles.subHeaderTitle, { color: t.text }]}>Drink Water</Text>
+              <View style={styles.iconSpacer} />
             </View>
 
-            <View
-              style={[
-                styles.motivationBox,
-                { backgroundColor: motivationBg, borderColor: motivationBorder },
-              ]}
-            >
-              <View style={styles.rowGap}>
-                {goalCompleted ? (
-                  <Award size={18} color={motivationColor} />
-                ) : (
-                  <Flame size={18} color={motivationColor} />
-                )}
-                <Text style={[styles.motivationBadge, { color: motivationColor }]}>
-                  {motivationState.badge}
+            <Text style={[styles.bodyText, { color: t.subtext, marginBottom: 14 }]}>
+              Every 1 cup (250 ml) adds +20 minutes to the reminder timer (2 cups = +40m, 3 cups = +60m).
+            </Text>
+
+            {goalCompleted ? (
+              <View style={[styles.card, { backgroundColor: t.successSoft, borderColor: t.success }]}>
+                <Text style={[styles.cardHeading, { color: t.success }]}>Cups Drunk Limit Reached</Text>
+                <Text style={[styles.bodyText, { color: t.text, marginTop: 4 }]}>
+                  You have already reached {activeGoalCups} cups ({activeGoalMl} ml). Adding more is disabled until a log is deleted or tomorrow starts.
                 </Text>
               </View>
-              <Text style={[styles.motivationTitle, { color: t.text }]}>{motivationState.title}</Text>
-              <Text style={[styles.bodyText, { color: t.subtext }]}>{motivationState.body}</Text>
-            </View>
-          </View>
-        </ScrollView>
-      )}
-
-      {screen === 'drink' && (
-        <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
-          <View style={styles.subHeader}>
-            <TouchableOpacity
-              onPress={() => setScreen('home')}
-              style={[styles.iconBtn, { backgroundColor: t.surface, borderColor: t.border }]}
-              accessibilityLabel="Back"
-            >
-              <ArrowLeft size={20} color={t.text} />
-            </TouchableOpacity>
-            <Text style={[styles.subHeaderTitle, { color: t.text }]}>Drink Water</Text>
-            <View style={styles.iconSpacer} />
-          </View>
-
-          <Text style={[styles.bodyText, { color: t.subtext, marginBottom: 14 }]}>
-            Every 1 cup (250 ml) adds +20 minutes to the reminder timer (2 cups = +40m, 3 cups = +60m).
-          </Text>
-
-          <View style={styles.actionRow}>
-            <TouchableOpacity
-              style={[styles.presetCard, { backgroundColor: t.surface, borderColor: t.primary }]}
-              onPress={() => addWaterLog(1)}
-            >
-              <Droplets size={22} color={t.primary} />
-              <Text style={[styles.presetTitle, { color: t.text }]}>1 Cup (250 ml)</Text>
-              <Text style={[styles.presetSub, { color: t.subtext }]}>+20m timer</Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={[styles.presetCard, { backgroundColor: t.surface, borderColor: t.primary }]}
-              onPress={() => addWaterLog(2)}
-            >
-              <Droplets size={22} color={t.primary} />
-              <Text style={[styles.presetTitle, { color: t.text }]}>2 Cups (500 ml)</Text>
-              <Text style={[styles.presetSub, { color: t.subtext }]}>+40m timer</Text>
-            </TouchableOpacity>
-          </View>
-
-          <View style={[styles.card, { backgroundColor: t.surface, borderColor: t.border }]}>
-            <Text style={[styles.cardHeading, { color: t.text, marginBottom: 10 }]}>
-              Choose unit to log
-            </Text>
-
-            <View style={styles.segmentRow}>
-              <TouchableOpacity
-                style={[
-                  styles.segmentBtn,
-                  { backgroundColor: drinkUnit === 'cups' ? t.primary : t.surfaceAlt },
-                ]}
-                onPress={() => {
-                  setDrinkUnit('cups');
-                  setDrinkError('');
-                }}
-              >
-                <Text
-                  style={[
-                    styles.segmentText,
-                    { color: drinkUnit === 'cups' ? '#FFFFFF' : t.text },
-                  ]}
-                >
-                  Cups (1 cup = 250 ml)
-                </Text>
-              </TouchableOpacity>
-
-              <TouchableOpacity
-                style={[
-                  styles.segmentBtn,
-                  { backgroundColor: drinkUnit === 'ml' ? t.primary : t.surfaceAlt },
-                ]}
-                onPress={() => {
-                  setDrinkUnit('ml');
-                  setDrinkError('');
-                }}
-              >
-                <Text
-                  style={[
-                    styles.segmentText,
-                    { color: drinkUnit === 'ml' ? '#FFFFFF' : t.text },
-                  ]}
-                >
-                  ml (Milliliters)
-                </Text>
-              </TouchableOpacity>
-            </View>
-
-            <Text style={[styles.inputLabel, { color: t.subtext }]}>
-              {drinkUnit === 'cups' ? 'Number of cups (e.g., 1, 2, 3)' : 'Amount in ml (e.g., 250, 500)'}
-            </Text>
-            <TextInput
-              value={drinkInput}
-              onChangeText={(val) => {
-                setDrinkInput(val);
-                if (drinkError) setDrinkError('');
-              }}
-              keyboardType="decimal-pad"
-              placeholder={drinkUnit === 'cups' ? 'e.g. 1, 2, or 3' : 'e.g. 250 or 500'}
-              placeholderTextColor={t.subtext}
-              style={[
-                styles.inputBox,
-                {
-                  color: t.text,
-                  backgroundColor: t.bg,
-                  borderColor: drinkError ? t.danger : t.border,
-                },
-              ]}
-            />
-
-            {drinkError ? (
-              <View style={[styles.errorBanner, { backgroundColor: t.dangerSoft }]}>
-                <AlertCircle size={16} color={t.danger} />
-                <Text style={[styles.errorText, { color: t.danger }]}>{drinkError}</Text>
-              </View>
-            ) : null}
-
-            <TouchableOpacity
-              style={[styles.primaryBtn, { backgroundColor: t.primary }]}
-              onPress={handleSaveCustomDrink}
-            >
-              <Text style={styles.primaryBtnText}>Save Intake</Text>
-            </TouchableOpacity>
-          </View>
-        </ScrollView>
-      )}
-
-      {screen === 'target' && (
-        <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
-          <View style={styles.subHeader}>
-            <TouchableOpacity
-              onPress={() => setScreen('home')}
-              style={[styles.iconBtn, { backgroundColor: t.surface, borderColor: t.border }]}
-              accessibilityLabel="Back"
-            >
-              <ArrowLeft size={20} color={t.text} />
-            </TouchableOpacity>
-            <Text style={[styles.subHeaderTitle, { color: t.text }]}>Cup Target</Text>
-            <View style={styles.iconSpacer} />
-          </View>
-
-          <View style={[styles.card, { backgroundColor: t.surface, borderColor: t.border }]}>
-            <Text style={[styles.cardHeading, { color: t.text }]}>Active Today Target</Text>
-            <Text style={[styles.bodyText, { color: t.subtext, marginTop: 4 }]}>
-              Today Goal: {activeGoalCups} cups ({activeGoalMl} ml) • Drunk Today: {cupsDrunkToday} cups
-            </Text>
-
-            <View style={styles.modeChoiceRow}>
-              <TouchableOpacity
-                style={[
-                  styles.modeChoiceBtn,
-                  {
-                    backgroundColor: activeTargetMode === 'weather' ? t.primary : t.surfaceAlt,
-                    borderColor: activeTargetMode === 'weather' ? t.primary : t.border,
-                  },
-                ]}
-                onPress={() => {
-                  setActiveTargetMode('weather');
-                  syncToBackend({
-                    dailyGoal: weatherMl,
-                    isCustomGoalActive: false,
-                  });
-                }}
-              >
-                <Text
-                  style={[
-                    styles.modeChoiceText,
-                    { color: activeTargetMode === 'weather' ? '#FFFFFF' : t.text },
-                  ]}
-                >
-                  Use Weather
-                </Text>
-              </TouchableOpacity>
-
-              <TouchableOpacity
-                style={[
-                  styles.modeChoiceBtn,
-                  {
-                    backgroundColor: activeTargetMode === 'checklist' ? t.primary : t.surfaceAlt,
-                    borderColor: activeTargetMode === 'checklist' ? t.primary : t.border,
-                  },
-                ]}
-                onPress={() => {
-                  setActiveTargetMode('checklist');
-                  syncToBackend({
-                    dailyGoal: latestTodayChecklistTargetMl,
-                    isCustomGoalActive: true,
-                  });
-                }}
-              >
-                <Text
-                  style={[
-                    styles.modeChoiceText,
-                    { color: activeTargetMode === 'checklist' ? '#FFFFFF' : t.text },
-                  ]}
-                >
-                  Use Target Checklist
-                </Text>
-              </TouchableOpacity>
-            </View>
-          </View>
-
-          <View style={[styles.card, { backgroundColor: t.surface, borderColor: t.border }]}>
-            <Text style={[styles.cardHeading, { color: t.text, marginBottom: 10 }]}>
-              Set Target for Today Only
-            </Text>
-
-            <View style={styles.segmentRow}>
-              <TouchableOpacity
-                style={[
-                  styles.segmentBtn,
-                  { backgroundColor: targetUnit === 'cups' ? t.primary : t.surfaceAlt },
-                ]}
-                onPress={() => setTargetUnit('cups')}
-              >
-                <Text
-                  style={[
-                    styles.segmentText,
-                    { color: targetUnit === 'cups' ? '#FFFFFF' : t.text },
-                  ]}
-                >
-                  Cups (1 cup = 250 ml)
-                </Text>
-              </TouchableOpacity>
-
-              <TouchableOpacity
-                style={[
-                  styles.segmentBtn,
-                  { backgroundColor: targetUnit === 'ml' ? t.primary : t.surfaceAlt },
-                ]}
-                onPress={() => setTargetUnit('ml')}
-              >
-                <Text
-                  style={[
-                    styles.segmentText,
-                    { color: targetUnit === 'ml' ? '#FFFFFF' : t.text },
-                  ]}
-                >
-                  ml (Milliliters)
-                </Text>
-              </TouchableOpacity>
-            </View>
-
-            <TextInput
-              value={targetInput}
-              onChangeText={setTargetInput}
-              keyboardType="number-pad"
-              placeholder={targetUnit === 'cups' ? 'e.g. 1, 2, or 10' : 'e.g. 250 or 2000'}
-              placeholderTextColor={t.subtext}
-              style={[
-                styles.inputBox,
-                { color: t.text, backgroundColor: t.bg, borderColor: t.border, marginTop: 10 },
-              ]}
-            />
-
-            <TouchableOpacity
-              style={[styles.primaryBtn, { backgroundColor: t.primary }]}
-              onPress={handleSaveTarget}
-            >
-              <Text style={styles.primaryBtnText}>Save Target to Checklist</Text>
-            </TouchableOpacity>
-          </View>
-
-          <View style={[styles.card, { backgroundColor: t.surface, borderColor: t.border }]}>
-            <Text style={[styles.cardHeading, { color: t.text }]}>Target Checklist</Text>
-
-            <View style={styles.filterRow}>
-              {['all', 'today', 'past'].map((tab) => {
-                const active = checklistTab === tab;
-                return (
+            ) : (
+              <>
+                <View style={styles.actionRow}>
                   <TouchableOpacity
-                    key={tab}
-                    style={[
-                      styles.filterChip,
-                      { backgroundColor: active ? t.primary : t.surfaceAlt },
-                    ]}
-                    onPress={() => setChecklistTab(tab)}
+                    style={[styles.presetCard, { backgroundColor: t.surface, borderColor: t.primary }]}
+                    onPress={() => addWaterLog(1)}
                   >
-                    <Text
+                    <Droplets size={22} color={t.primary} />
+                    <Text style={[styles.presetTitle, { color: t.text }]}>1 Cup (250 ml)</Text>
+                    <Text style={[styles.presetSub, { color: t.subtext }]}>+20m timer</Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={[styles.presetCard, { backgroundColor: t.surface, borderColor: t.primary }]}
+                    onPress={() => addWaterLog(2)}
+                  >
+                    <Droplets size={22} color={t.primary} />
+                    <Text style={[styles.presetTitle, { color: t.text }]}>2 Cups (500 ml)</Text>
+                    <Text style={[styles.presetSub, { color: t.subtext }]}>+40m timer</Text>
+                  </TouchableOpacity>
+                </View>
+
+                <View style={[styles.card, { backgroundColor: t.surface, borderColor: t.border }]}>
+                  <Text style={[styles.cardHeading, { color: t.text, marginBottom: 10 }]}>
+                    Choose unit to log
+                  </Text>
+
+                  <View style={styles.segmentRow}>
+                    <TouchableOpacity
                       style={[
-                        styles.filterChipText,
-                        { color: active ? '#FFFFFF' : t.text },
+                        styles.segmentBtn,
+                        { backgroundColor: drinkUnit === 'cups' ? t.primary : t.surfaceAlt },
+                      ]}
+                      onPress={() => {
+                        setDrinkUnit('cups');
+                        setDrinkError('');
+                      }}
+                    >
+                      <Text
+                        style={[
+                          styles.segmentText,
+                          { color: drinkUnit === 'cups' ? '#FFFFFF' : t.text },
+                        ]}
+                      >
+                        Cups (1 cup = 250 ml)
+                      </Text>
+                    </TouchableOpacity>
+
+                    <TouchableOpacity
+                      style={[
+                        styles.segmentBtn,
+                        { backgroundColor: drinkUnit === 'ml' ? t.primary : t.surfaceAlt },
+                      ]}
+                      onPress={() => {
+                        setDrinkUnit('ml');
+                        setDrinkError('');
+                      }}
+                    >
+                      <Text
+                        style={[
+                          styles.segmentText,
+                          { color: drinkUnit === 'ml' ? '#FFFFFF' : t.text },
+                        ]}
+                      >
+                        ml (Milliliters)
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+
+                  <Text style={[styles.inputLabel, { color: t.subtext }]}>
+                    {drinkUnit === 'cups' ? 'Number of cups (e.g., 1, 2, 3)' : 'Amount in ml (e.g., 250, 500)'}
+                  </Text>
+                  <TextInput
+                    value={drinkInput}
+                    onChangeText={(val) => {
+                      setDrinkInput(val);
+                      if (drinkError) setDrinkError('');
+                    }}
+                    keyboardType="decimal-pad"
+                    placeholder={drinkUnit === 'cups' ? 'e.g. 1, 2, or 3' : 'e.g. 250 or 500'}
+                    placeholderTextColor={t.subtext}
+                    style={[
+                      styles.inputBox,
+                      {
+                        color: t.text,
+                        backgroundColor: t.bg,
+                        borderColor: drinkError ? t.danger : t.border,
+                      },
+                    ]}
+                  />
+
+                  {drinkError ? (
+                    <View style={[styles.errorBanner, { backgroundColor: t.dangerSoft }]}>
+                      <AlertCircle size={16} color={t.danger} />
+                      <Text style={[styles.errorText, { color: t.danger }]}>{drinkError}</Text>
+                    </View>
+                  ) : null}
+
+                  <TouchableOpacity
+                    style={[styles.primaryBtn, { backgroundColor: t.primary }]}
+                    onPress={handleSaveCustomDrink}
+                  >
+                    <Text style={styles.primaryBtnText}>Save Intake</Text>
+                  </TouchableOpacity>
+                </View>
+              </>
+            )}
+          </ScrollView>
+        )}
+
+        {screen === 'target' && (
+          <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
+            <View style={styles.subHeader}>
+              <TouchableOpacity
+                onPress={() => setScreen('home')}
+                style={[styles.iconBtn, { backgroundColor: t.surface, borderColor: t.border }]}
+                accessibilityLabel="Back"
+              >
+                <ArrowLeft size={20} color={t.text} />
+              </TouchableOpacity>
+              <Text style={[styles.subHeaderTitle, { color: t.text }]}>Cup Target</Text>
+              <View style={styles.iconSpacer} />
+            </View>
+
+            <View style={[styles.card, { backgroundColor: t.surface, borderColor: t.border }]}>
+              <Text style={[styles.cardHeading, { color: t.text }]}>Active Today Target</Text>
+              <Text style={[styles.bodyText, { color: t.subtext, marginTop: 4 }]}>
+                Today Goal: {activeGoalCups} cups ({activeGoalMl} ml) • Drunk Today: {cupsDrunkToday} cups
+              </Text>
+
+              <View style={styles.modeChoiceRow}>
+                <TouchableOpacity
+                  style={[
+                    styles.modeChoiceBtn,
+                    {
+                      backgroundColor: activeTargetMode === 'weather' ? t.primary : t.surfaceAlt,
+                      borderColor: activeTargetMode === 'weather' ? t.primary : t.border,
+                    },
+                  ]}
+                  onPress={() => {
+                    if (goalCompleted) {
+                      showAlertMessage('Limit Reached: Cups Drunk is already full.');
+                      return;
+                    }
+                    setActiveTargetMode('weather');
+                    syncToBackend({
+                      dailyGoal: weatherMl,
+                      isCustomGoalActive: false,
+                    });
+                  }}
+                >
+                  <Text
+                    style={[
+                      styles.modeChoiceText,
+                      { color: activeTargetMode === 'weather' ? '#FFFFFF' : t.text },
+                    ]}
+                  >
+                    Use Weather ({weatherCups} cups)
+                  </Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={[
+                    styles.modeChoiceBtn,
+                    {
+                      backgroundColor: activeTargetMode === 'checklist' ? t.primary : t.surfaceAlt,
+                      borderColor: activeTargetMode === 'checklist' ? t.primary : t.border,
+                    },
+                  ]}
+                  onPress={() => {
+                    if (goalCompleted) {
+                      showAlertMessage('Limit Reached: Cups Drunk is already full.');
+                      return;
+                    }
+                    setActiveTargetMode('checklist');
+                    syncToBackend({
+                      dailyGoal: latestTodayChecklistTargetMl,
+                      isCustomGoalActive: true,
+                    });
+                  }}
+                >
+                  <Text
+                    style={[
+                      styles.modeChoiceText,
+                      { color: activeTargetMode === 'checklist' ? '#FFFFFF' : t.text },
+                    ]}
+                  >
+                    Use Target Checklist
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+
+            <View style={[styles.card, { backgroundColor: t.surface, borderColor: t.border }]}>
+              <Text style={[styles.cardHeading, { color: t.text, marginBottom: 10 }]}>
+                Set Target for Today Only
+              </Text>
+
+              {goalCompleted ? (
+                <Text style={[styles.bodyText, { color: t.success }]}>
+                  Cups Drunk limit reached ({activeGoalCups} cups). Adding a new target is locked.
+                </Text>
+              ) : (
+                <>
+                  <View style={styles.segmentRow}>
+                    <TouchableOpacity
+                      style={[
+                        styles.segmentBtn,
+                        { backgroundColor: targetUnit === 'cups' ? t.primary : t.surfaceAlt },
+                      ]}
+                      onPress={() => setTargetUnit('cups')}
+                    >
+                      <Text
+                        style={[
+                          styles.segmentText,
+                          { color: targetUnit === 'cups' ? '#FFFFFF' : t.text },
+                        ]}
+                      >
+                        Cups (1 cup = 250 ml)
+                      </Text>
+                    </TouchableOpacity>
+
+                    <TouchableOpacity
+                      style={[
+                        styles.segmentBtn,
+                        { backgroundColor: targetUnit === 'ml' ? t.primary : t.surfaceAlt },
+                      ]}
+                      onPress={() => setTargetUnit('ml')}
+                    >
+                      <Text
+                        style={[
+                          styles.segmentText,
+                          { color: targetUnit === 'ml' ? '#FFFFFF' : t.text },
+                        ]}
+                      >
+                        ml (Milliliters)
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+
+                  <TextInput
+                    value={targetInput}
+                    onChangeText={setTargetInput}
+                    keyboardType="number-pad"
+                    placeholder={targetUnit === 'cups' ? 'e.g. 1, 2, or 10' : 'e.g. 250 or 2000'}
+                    placeholderTextColor={t.subtext}
+                    style={[
+                      styles.inputBox,
+                      { color: t.text, backgroundColor: t.bg, borderColor: t.border, marginTop: 10 },
+                    ]}
+                  />
+
+                  <TouchableOpacity
+                    style={[styles.primaryBtn, { backgroundColor: t.primary }]}
+                    onPress={handleSaveTarget}
+                  >
+                    <Text style={styles.primaryBtnText}>Save Target to Checklist</Text>
+                  </TouchableOpacity>
+                </>
+              )}
+            </View>
+
+            <View style={[styles.card, { backgroundColor: t.surface, borderColor: t.border }]}>
+              <Text style={[styles.cardHeading, { color: t.text }]}>Target Checklist</Text>
+
+              <View style={styles.filterRow}>
+                {['all', 'today', 'past'].map((tab) => {
+                  const active = checklistTab === tab;
+                  return (
+                    <TouchableOpacity
+                      key={tab}
+                      style={[
+                        styles.filterChip,
+                        { backgroundColor: active ? t.primary : t.surfaceAlt },
+                      ]}
+                      onPress={() => setChecklistTab(tab)}
+                    >
+                      <Text
+                        style={[
+                          styles.filterChipText,
+                          { color: active ? '#FFFFFF' : t.text },
+                        ]}
+                      >
+                        {tab === 'all' ? 'All' : tab === 'today' ? 'Today' : 'Past'}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+
+              {filteredChecklist.length === 0 ? (
+                <Text style={[styles.bodyText, { color: t.subtext, marginTop: 10 }]}>
+                  No checklist items in this view.
+                </Text>
+              ) : (
+                filteredChecklist.map((item) => {
+                  const isPastItem = item.dateKey !== getTodayKey();
+                  const isDone = !isPastItem && totalMlToday >= item.targetMl;
+                  const cupsVal = Math.round((item.targetMl || CUP_ML) / CUP_ML);
+                  const statusLabel = isPastItem
+                    ? 'Not Drunk'
+                    : isDone
+                    ? 'Drank'
+                    : 'Not Drunk';
+
+                  return (
+                    <View
+                      key={item.id}
+                      style={[
+                        styles.checklistRow,
+                        {
+                          borderColor: t.border,
+                          backgroundColor: isPastItem ? t.surfaceAlt : t.bg,
+                          opacity: isPastItem ? 0.85 : 1,
+                        },
                       ]}
                     >
-                      {tab === 'all' ? 'All' : tab === 'today' ? 'Today' : 'Past'}
+                      <View style={{ flex: 1 }}>
+                        <View style={styles.rowGapSmall}>
+                          {isPastItem ? <Lock size={14} color={t.subtext} /> : null}
+                          <Text style={[styles.statLabel, { color: t.text }]}>{item.label}</Text>
+                        </View>
+                        <Text style={[styles.smallMeta, { color: t.subtext }]}>
+                          {cupsVal} cups ({item.targetMl} ml) • {item.targetDate}
+                          {isPastItem ? ' • Past day (locked)' : ''}
+                        </Text>
+                      </View>
+                      <View
+                        style={[
+                          styles.statusPill,
+                          {
+                            backgroundColor: isPastItem
+                              ? t.dangerSoft
+                              : isDone
+                              ? t.successSoft
+                              : t.warningSoft,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.statusPillText,
+                            {
+                              color: isPastItem
+                                ? t.danger
+                                : isDone
+                                ? t.success
+                                : t.warning,
+                            },
+                          ]}
+                        >
+                          {statusLabel}
+                        </Text>
+                      </View>
+                    </View>
+                  );
+                })
+              )}
+            </View>
+          </ScrollView>
+        )}
+
+        {screen === 'history' && (
+          <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
+            <View style={styles.subHeader}>
+              <TouchableOpacity
+                onPress={() => {
+                  setSelectedIds([]);
+                  setSelectionMode(false);
+                  setScreen('home');
+                }}
+                style={[styles.iconBtn, { backgroundColor: t.surface, borderColor: t.border }]}
+                accessibilityLabel="Back"
+              >
+                <ArrowLeft size={20} color={t.text} />
+              </TouchableOpacity>
+              <Text style={[styles.subHeaderTitle, { color: t.text }]}>History</Text>
+              <View style={styles.iconSpacer} />
+            </View>
+
+            <View style={styles.historyToolbar}>
+              <TouchableOpacity
+                style={[styles.toolBtn, { backgroundColor: t.surface, borderColor: t.border }]}
+                onPress={handleSelectAllLogs}
+              >
+                <Text style={[styles.toolBtnText, { color: t.primary }]}>
+                  {selectedIds.length === logs.length && logs.length > 0 ? 'Deselect All' : 'Select All'}
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={[
+                  styles.toolBtn,
+                  { backgroundColor: selectedIds.length > 0 ? t.danger : t.surfaceAlt },
+                ]}
+                disabled={selectedIds.length === 0}
+                onPress={handleDeleteSelectedLogs}
+              >
+                <Trash2 size={15} color={selectedIds.length > 0 ? '#FFFFFF' : t.subtext} />
+                <Text
+                  style={[
+                    styles.toolBtnText,
+                    { color: selectedIds.length > 0 ? '#FFFFFF' : t.subtext },
+                  ]}
+                >
+                  Delete ({selectedIds.length})
+                </Text>
+              </TouchableOpacity>
+            </View>
+
+            <Text style={[styles.sectionEyebrow, { color: t.subtext, marginBottom: 8 }]}>
+              SAVED LOGS (DELETING REDUCES TIMER)
+            </Text>
+
+            {logs.length === 0 ? (
+              <View style={[styles.card, { backgroundColor: t.surface, borderColor: t.border }]}>
+                <Text style={[styles.bodyText, { color: t.subtext }]}>
+                  No water logs recorded yet. Use Drink Water or the + button below.
+                </Text>
+              </View>
+            ) : (
+              logs.map((item) => {
+                const checked = selectedIds.includes(item.id);
+                const mlVal = Number(item.amount || 0);
+                const cupsVal = Number((mlVal / CUP_ML).toFixed(2));
+                const logPauseMin = Math.round(cupsVal * PAUSE_MINUTES_PER_CUP);
+                return (
+                  <TouchableOpacity
+                    key={item.id}
+                    onLongPress={() => toggleSelectLog(item.id)}
+                    onPress={() => {
+                      if (selectionMode) {
+                        toggleSelectLog(item.id);
+                      }
+                    }}
+                    style={[
+                      styles.historyItem,
+                      {
+                        backgroundColor: t.surface,
+                        borderColor: checked ? t.primary : t.border,
+                      },
+                    ]}
+                  >
+                    <View style={{ flex: 1 }}>
+                      <Text style={[styles.statLabel, { color: t.text }]}>
+                        {cupsVal} {cupsVal === 1 ? 'cup' : 'cups'} ({mlVal} ml) • -{logPauseMin}m if deleted
+                      </Text>
+                      <Text style={[styles.smallMeta, { color: t.subtext }]}>
+                        {item.date || 'Today'} • {item.time}
+                      </Text>
+                    </View>
+                    <TouchableOpacity
+                      onPress={() => toggleSelectLog(item.id)}
+                      style={[
+                        styles.checkboxBox,
+                        {
+                          borderColor: checked ? t.primary : t.border,
+                          backgroundColor: checked ? t.primary : 'transparent',
+                        },
+                      ]}
+                    >
+                      {checked ? <CheckCircle2 size={16} color="#FFFFFF" /> : null}
+                    </TouchableOpacity>
+                  </TouchableOpacity>
+                );
+              })
+            )}
+          </ScrollView>
+        )}
+
+        {screen === 'settings' && (
+          <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
+            <View style={styles.subHeader}>
+              <TouchableOpacity
+                onPress={() => setScreen('home')}
+                style={[styles.iconBtn, { backgroundColor: t.surface, borderColor: t.border }]}
+                accessibilityLabel="Back"
+              >
+                <ArrowLeft size={20} color={t.text} />
+              </TouchableOpacity>
+              <Text style={[styles.subHeaderTitle, { color: t.text }]}>Settings</Text>
+              <View style={styles.iconSpacer} />
+            </View>
+
+            <TouchableOpacity
+              style={[styles.settingRow, { backgroundColor: t.surface, borderColor: t.border }]}
+              onPress={() => setThemeModalVisible(true)}
+            >
+              <View style={styles.rowGap}>
+                <Palette size={20} color={t.primary} />
+                <View>
+                  <Text style={[styles.statLabel, { color: t.text }]}>Water Theme</Text>
+                  <Text style={[styles.smallMeta, { color: t.subtext }]}>Pick your water theme</Text>
+                </View>
+              </View>
+              <View style={styles.rowGapSmall}>
+                <Text style={[styles.linkText, { color: t.primary }]}>{t.name}</Text>
+                <ChevronRight size={18} color={t.subtext} />
+              </View>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={[styles.settingRow, { backgroundColor: t.surface, borderColor: t.border }]}
+              onPress={() => {
+                setBuzzInput(String(buzzIntervalSec));
+                setScreen('snooze');
+              }}
+            >
+              <View style={styles.rowGap}>
+                <Volume2 size={20} color={t.primary} />
+                <View>
+                  <Text style={[styles.statLabel, { color: t.text }]}>Drink Snooze & Alarm Sound</Text>
+                  <Text style={[styles.smallMeta, { color: t.subtext }]}>
+                    {selectedSoundOption.name} • Repeat every {buzzIntervalSec}s
+                  </Text>
+                </View>
+              </View>
+              <View style={styles.rowGapSmall}>
+                <Text style={[styles.linkText, { color: t.primary }]}>{buzzIntervalSec}s</Text>
+                <ChevronRight size={18} color={t.subtext} />
+              </View>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={[styles.settingRow, { backgroundColor: t.surface, borderColor: t.border }]}
+              onPress={() => setScreen('help')}
+            >
+              <View style={styles.rowGap}>
+                <HelpCircle size={20} color={t.primary} />
+                <View>
+                  <Text style={[styles.statLabel, { color: t.text }]}>Help Center</Text>
+                  <Text style={[styles.smallMeta, { color: t.subtext }]}>Guides and common questions</Text>
+                </View>
+              </View>
+              <ChevronRight size={18} color={t.subtext} />
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={[styles.settingRow, { backgroundColor: t.surface, borderColor: t.border }]}
+              onPress={() => setScreen('about')}
+            >
+              <View style={styles.rowGap}>
+                <Info size={20} color={t.primary} />
+                <View>
+                  <Text style={[styles.statLabel, { color: t.text }]}>About</Text>
+                  <Text style={[styles.smallMeta, { color: t.subtext }]}>
+                    Measurement & Alert Standards, app info
+                  </Text>
+                </View>
+              </View>
+              <ChevronRight size={18} color={t.subtext} />
+            </TouchableOpacity>
+          </ScrollView>
+        )}
+
+        {screen === 'snooze' && (
+          <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
+            <View style={styles.subHeader}>
+              <TouchableOpacity
+                onPress={() => setScreen('settings')}
+                style={[styles.iconBtn, { backgroundColor: t.surface, borderColor: t.border }]}
+                accessibilityLabel="Back"
+              >
+                <ArrowLeft size={20} color={t.text} />
+              </TouchableOpacity>
+              <Text style={[styles.subHeaderTitle, { color: t.text }]}>Drink Snooze & Alarm</Text>
+              <View style={styles.iconSpacer} />
+            </View>
+
+            <View style={[styles.card, { backgroundColor: t.surface, borderColor: t.border }]}>
+              <View style={styles.rowBetween}>
+                <View style={{ flex: 1, paddingRight: 12 }}>
+                  <Text style={[styles.cardHeading, { color: t.text }]}>Hydration Alarm & Vibration</Text>
+                  <Text style={[styles.bodyText, { color: t.subtext, marginTop: 4 }]}>
+                    Does not stop on back or leaving the app—only stops once you enter a cup or reach target.
+                  </Text>
+                </View>
+                <Switch
+                  value={vibrationEnabled}
+                  onValueChange={(val) => {
+                    setVibrationEnabled(val);
+                    if (!val || goalCompleted) {
+                      stopVibrationAlert();
+                      clearScheduledHydrationAlerts();
+                    } else if (pauseRemainingSec > 0) {
+                      scheduleBackgroundHydrationAlerts(
+                        pauseRemainingSec,
+                        buzzIntervalSec,
+                        true,
+                        false,
+                        selectedSoundOption,
+                        phoneMutedMode
+                      );
+                    }
+                    syncToBackend({ remindersEnabled: val });
+                  }}
+                  trackColor={{ false: t.border, true: t.primary }}
+                />
+              </View>
+
+              <TouchableOpacity
+                style={[
+                  styles.soundPickerBox,
+                  { backgroundColor: t.surfaceAlt, borderColor: t.border, marginTop: 14 },
+                ]}
+                onPress={() => setSoundModalVisible(true)}
+              >
+                <View style={styles.rowGap}>
+                  <Bell size={20} color={t.primary} />
+                  <View>
+                    <Text style={[styles.statLabel, { color: t.text }]}>Alarm Sound Choice</Text>
+                    <Text style={[styles.smallMeta, { color: t.subtext }]}>
+                      {selectedSoundOption.name} — {selectedSoundOption.subtitle}
+                    </Text>
+                  </View>
+                </View>
+                <ChevronRight size={18} color={t.primary} />
+              </TouchableOpacity>
+
+              <View
+                style={[
+                  styles.rowBetween,
+                  {
+                    marginTop: 14,
+                    paddingTop: 14,
+                    borderTopWidth: 1,
+                    borderTopColor: t.border,
+                  },
+                ]}
+              >
+                <View style={{ flex: 1, paddingRight: 12 }}>
+                  <View style={styles.rowGapSmall}>
+                    {phoneMutedMode ? (
+                      <VolumeX size={16} color={t.warning} />
+                    ) : (
+                      <Volume2 size={16} color={t.primary} />
+                    )}
+                    <Text style={[styles.statLabel, { color: t.text }]}>
+                      Phone Muted / Vibrate-Only Mode
+                    </Text>
+                  </View>
+                  <Text style={[styles.smallMeta, { color: t.subtext }]}>
+                    Vibration stays active regardless of silent mode; turn ON to suppress notification sound.
+                  </Text>
+                </View>
+                <Switch
+                  value={phoneMutedMode}
+                  onValueChange={(val) => {
+                    setPhoneMutedMode(val);
+                    if (vibrationEnabled && !goalCompleted) {
+                      triggerStrongVibration({ enabled: true });
+                    }
+                  }}
+                  trackColor={{ false: t.border, true: t.primary }}
+                />
+              </View>
+
+              {pauseRemainingSec > 0 && !goalCompleted && (
+                <View style={[styles.timerPill, { backgroundColor: t.primarySoft, borderColor: t.border }]}>
+                  <Text style={[styles.timerPillText, { color: t.text }]}>
+                    Active pause remaining: {formatSecondsToClock(pauseRemainingSec)}
+                  </Text>
+                </View>
+              )}
+
+              <Text style={[styles.inputLabel, { color: t.subtext, marginTop: 14 }]}>
+                Repeat every (seconds, default 60s = 1 minute)
+              </Text>
+              <TextInput
+                value={buzzInput}
+                onChangeText={setBuzzInput}
+                keyboardType="number-pad"
+                placeholder="60"
+                placeholderTextColor={t.subtext}
+                style={[
+                  styles.inputBox,
+                  { color: t.text, backgroundColor: t.bg, borderColor: t.border },
+                ]}
+              />
+
+              <TouchableOpacity
+                style={[styles.primaryBtn, { backgroundColor: t.primary }]}
+                onPress={handleSaveBuzzInterval}
+              >
+                <Text style={styles.primaryBtnText}>Save Interval & Sound</Text>
+              </TouchableOpacity>
+            </View>
+          </ScrollView>
+        )}
+
+        {screen === 'help' && (
+          <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
+            <View style={styles.subHeader}>
+              <TouchableOpacity
+                onPress={() => setScreen('settings')}
+                style={[styles.iconBtn, { backgroundColor: t.surface, borderColor: t.border }]}
+                accessibilityLabel="Back"
+              >
+                <ArrowLeft size={20} color={t.text} />
+              </TouchableOpacity>
+              <Text style={[styles.subHeaderTitle, { color: t.text }]}>Help Center</Text>
+              <View style={styles.iconSpacer} />
+            </View>
+
+            {[
+              {
+                title: 'Saving Entries, Back & Reopen Persistence',
+                summary: 'Your logged cups, targets, timer, and settings stay saved.',
+                detail:
+                  'Entries such as 1 cup or 2 cups are saved automatically. Going back, switching screens, or closing and reopening the app keeps your recorded data instead of wiping it out.',
+              },
+              {
+                title: 'Vibration Stays Until You Entry a Cup',
+                summary: 'Does not stop on back or leaving the app; stops on cup entry.',
+                detail:
+                  'Vibration continues even when pressing back, switching screens, or leaving the app—stopping only once you entry/log a cup or reach your daily Cups Drunk limit.',
+              },
+              {
+                title: 'Current Weather (Locked for the Day)',
+                summary: 'Fetches current Open-Meteo weather and stays fixed for the day.',
+                detail:
+                  'The app reads current temperature from Open-Meteo and locks today’s detected weather recommendation so it does not keep refreshing unpredictably.',
+              },
+              {
+                title: 'Cups Drunk Limit, Checklist & Deleting Logs',
+                summary: 'Adding stops at limit; checklist updates target; deleting reduces timer.',
+                detail:
+                  'Once Cups Drunk reaches the daily limit, adding more is locked in both Weather and Target Checklist, and the timer stops. Adding a new checklist target updates the checklist target in Cup Target. Deleting history logs reduces the remaining timer based on the deleted cups.',
+              },
+            ].map((guide) => (
+              <TouchableOpacity
+                key={guide.title}
+                style={[styles.card, { backgroundColor: t.surface, borderColor: t.border }]}
+                onPress={() => setHelpModalItem(guide)}
+              >
+                <View style={styles.rowBetween}>
+                  <Text style={[styles.cardHeading, { color: t.text }]}>{guide.title}</Text>
+                  <ChevronRight size={18} color={t.primary} />
+                </View>
+                <Text style={[styles.bodyText, { color: t.subtext, marginTop: 6 }]}>{guide.summary}</Text>
+              </TouchableOpacity>
+            ))}
+          </ScrollView>
+        )}
+
+        {screen === 'about' && (
+          <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
+            <View style={styles.subHeader}>
+              <TouchableOpacity
+                onPress={() => setScreen('settings')}
+                style={[styles.iconBtn, { backgroundColor: t.surface, borderColor: t.border }]}
+                accessibilityLabel="Back"
+              >
+                <ArrowLeft size={20} color={t.text} />
+              </TouchableOpacity>
+              <Text style={[styles.subHeaderTitle, { color: t.text }]}>About</Text>
+              <View style={styles.iconSpacer} />
+            </View>
+
+            <View style={[styles.card, { backgroundColor: t.surface, borderColor: t.border }]}>
+              <Text style={[styles.cardHeading, { color: t.text }]}>Tubig Time</Text>
+              <Text style={[styles.bodyText, { color: t.subtext, marginTop: 6 }]}>
+                Daily hydration tracker with locked current Open-Meteo weather targets, persistent
+                intake logs, selectable alarm clock sounds, persistent vibration alerts until you
+                entry a cup, and Cups Drunk limit controls.
+              </Text>
+            </View>
+
+            <View style={[styles.card, { backgroundColor: t.surface, borderColor: t.border }]}>
+              <Text style={[styles.cardHeading, { color: t.text }]}>
+                Measurement & Alert Standards
+              </Text>
+              <Text style={[styles.bodyText, { color: t.subtext, marginTop: 6, marginBottom: 8 }]}>
+                • +20 minutes pause added per 1 cup (250 ml) logged{'\n'}• Deleting history logs
+                subtracts their corresponding pause time{'\n'}• Vibration does not stop on back or
+                leaving the app—only stops when you entry a cup or reach target{'\n'}• Alert and
+                vibration trigger together even when not on silent mode
+              </Text>
+
+              <Text style={[styles.statLabel, { color: t.text, marginTop: 4, marginBottom: 6 }]}>
+                Cups to Milliliters (ml) Reference
+              </Text>
+              {CUP_ML_REFERENCE.map((row) => (
+                <View
+                  key={row.cups}
+                  style={[styles.refRow, { borderBottomColor: t.border }]}
+                >
+                  <Text style={[styles.bodyText, { color: t.text }]}>
+                    {row.cups} {row.cups === 1 ? 'cup' : 'cups'}
+                  </Text>
+                  <Text style={[styles.statLabel, { color: t.primary }]}>{row.ml} ml</Text>
+                </View>
+              ))}
+            </View>
+          </ScrollView>
+        )}
+
+        <Modal
+          visible={soundModalVisible}
+          transparent
+          animationType="fade"
+          onRequestClose={() => setSoundModalVisible(false)}
+        >
+          <View style={styles.modalBackdrop}>
+            <View style={[styles.modalCard, { backgroundColor: t.surface, borderColor: t.border }]}>
+              <View style={styles.rowBetween}>
+                <Text style={[styles.cardHeading, { color: t.text }]}>Choose Alarm Sound</Text>
+                <TouchableOpacity onPress={() => setSoundModalVisible(false)}>
+                  <X size={20} color={t.subtext} />
+                </TouchableOpacity>
+              </View>
+              <Text style={[styles.smallMeta, { color: t.subtext, marginTop: 4, marginBottom: 6 }]}>
+                Tap a sound to select and preview:
+              </Text>
+
+              {ALARM_SOUND_OPTIONS.map((option) => {
+                const isSelected = selectedSoundId === option.id;
+                return (
+                  <TouchableOpacity
+                    key={option.id}
+                    style={[
+                      styles.themeOptionBtn,
+                      {
+                        backgroundColor: isSelected ? t.primary : t.surfaceAlt,
+                      },
+                    ]}
+                    onPress={() => handleSelectAlarmSound(option)}
+                  >
+                    <View style={styles.rowBetween}>
+                      <Text
+                        style={[
+                          styles.themeOptionTitle,
+                          { color: isSelected ? '#FFFFFF' : t.text },
+                        ]}
+                      >
+                        {option.name}
+                      </Text>
+                      {isSelected ? <CheckCircle2 size={18} color="#FFFFFF" /> : null}
+                    </View>
+                    <Text
+                      style={[
+                        styles.themeOptionSub,
+                        { color: isSelected ? '#E0F2FE' : t.subtext },
+                      ]}
+                    >
+                      {option.subtitle}
                     </Text>
                   </TouchableOpacity>
                 );
               })}
             </View>
-
-            {filteredChecklist.length === 0 ? (
-              <Text style={[styles.bodyText, { color: t.subtext, marginTop: 10 }]}>
-                No checklist items in this view.
-              </Text>
-            ) : (
-              filteredChecklist.map((item) => {
-                const isPastItem = item.dateKey !== getTodayKey();
-                const isDone = !isPastItem && totalMlToday >= item.targetMl;
-                const cupsVal = Math.round((item.targetMl || CUP_ML) / CUP_ML);
-                const statusLabel = isPastItem
-                  ? 'Not Drunk'
-                  : isDone
-                  ? 'Drank'
-                  : 'Not Drunk';
-
-                return (
-                  <View
-                    key={item.id}
-                    style={[
-                      styles.checklistRow,
-                      {
-                        borderColor: t.border,
-                        backgroundColor: isPastItem ? t.surfaceAlt : t.bg,
-                        opacity: isPastItem ? 0.85 : 1,
-                      },
-                    ]}
-                  >
-                    <View style={{ flex: 1 }}>
-                      <View style={styles.rowGapSmall}>
-                        {isPastItem ? <Lock size={14} color={t.subtext} /> : null}
-                        <Text style={[styles.statLabel, { color: t.text }]}>{item.label}</Text>
-                      </View>
-                      <Text style={[styles.smallMeta, { color: t.subtext }]}>
-                        {cupsVal} cups ({item.targetMl} ml) • {item.targetDate}
-                        {isPastItem ? ' • Past day (locked)' : ''}
-                      </Text>
-                    </View>
-                    <View
-                      style={[
-                        styles.statusPill,
-                        {
-                          backgroundColor: isPastItem
-                            ? t.dangerSoft
-                            : isDone
-                            ? t.successSoft
-                            : t.warningSoft,
-                        },
-                      ]}
-                    >
-                      <Text
-                        style={[
-                          styles.statusPillText,
-                          {
-                            color: isPastItem
-                              ? t.danger
-                              : isDone
-                              ? t.success
-                              : t.warning,
-                          },
-                        ]}
-                      >
-                        {statusLabel}
-                      </Text>
-                    </View>
-                  </View>
-                );
-              })
-            )}
           </View>
-        </ScrollView>
-      )}
+        </Modal>
 
-      {screen === 'history' && (
-        <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
-          <View style={styles.subHeader}>
-            <TouchableOpacity
-              onPress={() => {
-                setSelectedIds([]);
-                setSelectionMode(false);
-                setScreen('home');
-              }}
-              style={[styles.iconBtn, { backgroundColor: t.surface, borderColor: t.border }]}
-              accessibilityLabel="Back"
-            >
-              <ArrowLeft size={20} color={t.text} />
-            </TouchableOpacity>
-            <Text style={[styles.subHeaderTitle, { color: t.text }]}>History</Text>
-            <View style={styles.iconSpacer} />
-          </View>
+        <Modal
+          visible={themeModalVisible}
+          transparent
+          animationType="fade"
+          onRequestClose={() => setThemeModalVisible(false)}
+        >
+          <View style={styles.modalBackdrop}>
+            <View style={[styles.modalCard, { backgroundColor: t.surface, borderColor: t.border }]}>
+              <View style={styles.rowBetween}>
+                <Text style={[styles.cardHeading, { color: t.text }]}>Water Theme</Text>
+                <TouchableOpacity onPress={() => setThemeModalVisible(false)}>
+                  <X size={20} color={t.subtext} />
+                </TouchableOpacity>
+              </View>
 
-          <View style={styles.historyToolbar}>
-            <TouchableOpacity
-              style={[styles.toolBtn, { backgroundColor: t.surface, borderColor: t.border }]}
-              onPress={handleSelectAllLogs}
-            >
-              <Text style={[styles.toolBtnText, { color: t.primary }]}>
-                {selectedIds.length === logs.length && logs.length > 0 ? 'Deselect All' : 'Select All'}
-              </Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={[
-                styles.toolBtn,
-                { backgroundColor: selectedIds.length > 0 ? t.danger : t.surfaceAlt },
-              ]}
-              disabled={selectedIds.length === 0}
-              onPress={handleDeleteSelectedLogs}
-            >
-              <Trash2 size={15} color={selectedIds.length > 0 ? '#FFFFFF' : t.subtext} />
-              <Text
+              <TouchableOpacity
                 style={[
-                  styles.toolBtnText,
-                  { color: selectedIds.length > 0 ? '#FFFFFF' : t.subtext },
+                  styles.themeOptionBtn,
+                  { backgroundColor: themeKey === 'softAqua' ? t.primary : t.surfaceAlt },
                 ]}
+                onPress={() => {
+                  setThemeKey('softAqua');
+                  setThemeModalVisible(false);
+                  syncToBackend({ themeMode: 'aqua' });
+                }}
               >
-                Delete ({selectedIds.length})
-              </Text>
-            </TouchableOpacity>
-          </View>
-
-          <Text style={[styles.sectionEyebrow, { color: t.subtext, marginBottom: 8 }]}>TODAY</Text>
-
-          {logs.length === 0 ? (
-            <View style={[styles.card, { backgroundColor: t.surface, borderColor: t.border }]}>
-              <Text style={[styles.bodyText, { color: t.subtext }]}>
-                No water logs recorded today. Use Drink Water or the + button below.
-              </Text>
-            </View>
-          ) : (
-            logs.map((item) => {
-              const checked = selectedIds.includes(item.id);
-              const mlVal = Number(item.amount || 0);
-              const cupsVal = Number((mlVal / CUP_ML).toFixed(2));
-              return (
-                <TouchableOpacity
-                  key={item.id}
-                  onLongPress={() => toggleSelectLog(item.id)}
-                  onPress={() => {
-                    if (selectionMode) {
-                      toggleSelectLog(item.id);
-                    }
-                  }}
+                <Text
                   style={[
-                    styles.historyItem,
-                    {
-                      backgroundColor: t.surface,
-                      borderColor: checked ? t.primary : t.border,
-                    },
+                    styles.themeOptionTitle,
+                    { color: themeKey === 'softAqua' ? '#FFFFFF' : t.text },
                   ]}
                 >
-                  <View style={{ flex: 1 }}>
-                    <Text style={[styles.statLabel, { color: t.text }]}>
-                      {cupsVal} {cupsVal === 1 ? 'cup' : 'cups'} ({mlVal} ml)
-                    </Text>
-                    <Text style={[styles.smallMeta, { color: t.subtext }]}>{item.time}</Text>
-                  </View>
-                  <TouchableOpacity
-                    onPress={() => toggleSelectLog(item.id)}
-                    style={[
-                      styles.checkboxBox,
-                      {
-                        borderColor: checked ? t.primary : t.border,
-                        backgroundColor: checked ? t.primary : 'transparent',
-                      },
-                    ]}
-                  >
-                    {checked ? <CheckCircle2 size={16} color="#FFFFFF" /> : null}
-                  </TouchableOpacity>
-                </TouchableOpacity>
-              );
-            })
-          )}
-        </ScrollView>
-      )}
-
-      {screen === 'settings' && (
-        <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
-          <View style={styles.subHeader}>
-            <TouchableOpacity
-              onPress={() => setScreen('home')}
-              style={[styles.iconBtn, { backgroundColor: t.surface, borderColor: t.border }]}
-              accessibilityLabel="Back"
-            >
-              <ArrowLeft size={20} color={t.text} />
-            </TouchableOpacity>
-            <Text style={[styles.subHeaderTitle, { color: t.text }]}>Settings</Text>
-            <View style={styles.iconSpacer} />
-          </View>
-
-          <TouchableOpacity
-            style={[styles.settingRow, { backgroundColor: t.surface, borderColor: t.border }]}
-            onPress={() => setThemeModalVisible(true)}
-          >
-            <View style={styles.rowGap}>
-              <Palette size={20} color={t.primary} />
-              <View>
-                <Text style={[styles.statLabel, { color: t.text }]}>Water Theme</Text>
-                <Text style={[styles.smallMeta, { color: t.subtext }]}>Pick your water theme</Text>
-              </View>
-            </View>
-            <View style={styles.rowGapSmall}>
-              <Text style={[styles.linkText, { color: t.primary }]}>{t.name}</Text>
-              <ChevronRight size={18} color={t.subtext} />
-            </View>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[styles.settingRow, { backgroundColor: t.surface, borderColor: t.border }]}
-            onPress={() => {
-              setBuzzInput(String(buzzIntervalSec));
-              setScreen('snooze');
-            }}
-          >
-            <View style={styles.rowGap}>
-              <Vibrate size={20} color={t.primary} />
-              <View>
-                <Text style={[styles.statLabel, { color: t.text }]}>Drink Snooze</Text>
-                <Text style={[styles.smallMeta, { color: t.subtext }]}>
-                  +20m per cup • Repeat every {buzzIntervalSec}s & every 5m
+                  Soft Aqua
                 </Text>
-              </View>
-            </View>
-            <View style={styles.rowGapSmall}>
-              <Text style={[styles.linkText, { color: t.primary }]}>{buzzIntervalSec}s</Text>
-              <ChevronRight size={18} color={t.subtext} />
-            </View>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[styles.settingRow, { backgroundColor: t.surface, borderColor: t.border }]}
-            onPress={() => setScreen('help')}
-          >
-            <View style={styles.rowGap}>
-              <HelpCircle size={20} color={t.primary} />
-              <View>
-                <Text style={[styles.statLabel, { color: t.text }]}>Help Center</Text>
-                <Text style={[styles.smallMeta, { color: t.subtext }]}>Guides and common questions</Text>
-              </View>
-            </View>
-            <ChevronRight size={18} color={t.subtext} />
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[styles.settingRow, { backgroundColor: t.surface, borderColor: t.border }]}
-            onPress={() => setScreen('about')}
-          >
-            <View style={styles.rowGap}>
-              <Info size={20} color={t.primary} />
-              <View>
-                <Text style={[styles.statLabel, { color: t.text }]}>About</Text>
-                <Text style={[styles.smallMeta, { color: t.subtext }]}>App details and standards</Text>
-              </View>
-            </View>
-            <ChevronRight size={18} color={t.subtext} />
-          </TouchableOpacity>
-        </ScrollView>
-      )}
-
-      {screen === 'snooze' && (
-        <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
-          <View style={styles.subHeader}>
-            <TouchableOpacity
-              onPress={() => setScreen('settings')}
-              style={[styles.iconBtn, { backgroundColor: t.surface, borderColor: t.border }]}
-              accessibilityLabel="Back"
-            >
-              <ArrowLeft size={20} color={t.text} />
-            </TouchableOpacity>
-            <Text style={[styles.subHeaderTitle, { color: t.text }]}>Drink Snooze</Text>
-            <View style={styles.iconSpacer} />
-          </View>
-
-          <View style={[styles.card, { backgroundColor: t.surface, borderColor: t.border }]}>
-            <View style={styles.rowBetween}>
-              <View style={{ flex: 1, paddingRight: 12 }}>
-                <Text style={[styles.cardHeading, { color: t.text }]}>Vibration Alert</Text>
-                <Text style={[styles.bodyText, { color: t.subtext, marginTop: 4 }]}>
-                  Vibrates and shows an alert when you haven't drunk water yet, repeats at your
-                  interval, and escalates every 5 minutes until you log water.
+                <Text
+                  style={[
+                    styles.themeOptionSub,
+                    { color: themeKey === 'softAqua' ? '#E0F2FE' : t.subtext },
+                  ]}
+                >
+                  Fresh & Bright
                 </Text>
-              </View>
-              <Switch
-                value={vibrationEnabled}
-                onValueChange={(val) => {
-                  setVibrationEnabled(val);
-                  if (!val || hasDrunkToday) {
-                    setAwaitingDrinkAlert(false);
-                    stopVibrationAlert();
-                    clearScheduledHydrationAlerts();
-                  } else if (pauseRemainingSec > 0) {
-                    scheduleBackgroundHydrationAlerts(
-                      pauseRemainingSec,
-                      buzzIntervalSec,
-                      true,
-                      hasDrunkToday
-                    );
-                  }
-                  syncToBackend({ remindersEnabled: val });
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={[
+                  styles.themeOptionBtn,
+                  { backgroundColor: themeKey === 'deepOcean' ? t.primary : t.surfaceAlt },
+                ]}
+                onPress={() => {
+                  setThemeKey('deepOcean');
+                  setThemeModalVisible(false);
+                  syncToBackend({ themeMode: 'deepOcean' });
                 }}
-                trackColor={{ false: t.border, true: t.primary }}
-              />
-            </View>
-
-            {pauseRemainingSec > 0 && (
-              <View style={[styles.timerPill, { backgroundColor: t.primarySoft, borderColor: t.border }]}>
-                <Text style={[styles.timerPillText, { color: t.text }]}>
-                  Active pause remaining: {formatSecondsToClock(pauseRemainingSec)}
+              >
+                <Text
+                  style={[
+                    styles.themeOptionTitle,
+                    { color: themeKey === 'deepOcean' ? '#FFFFFF' : t.text },
+                  ]}
+                >
+                  Deep Ocean
                 </Text>
-              </View>
-            )}
-
-            <Text style={[styles.inputLabel, { color: t.subtext, marginTop: 14 }]}>
-              Buzz every (seconds, default 60s = 1 minute)
-            </Text>
-            <TextInput
-              value={buzzInput}
-              onChangeText={setBuzzInput}
-              keyboardType="number-pad"
-              placeholder="60"
-              placeholderTextColor={t.subtext}
-              style={[
-                styles.inputBox,
-                { color: t.text, backgroundColor: t.bg, borderColor: t.border },
-              ]}
-            />
-
-            <TouchableOpacity
-              style={[styles.primaryBtn, { backgroundColor: t.primary }]}
-              onPress={handleSaveBuzzInterval}
-            >
-              <Text style={styles.primaryBtnText}>Save Interval</Text>
-            </TouchableOpacity>
+                <Text
+                  style={[
+                    styles.themeOptionSub,
+                    { color: themeKey === 'deepOcean' ? '#E0F2FE' : t.subtext },
+                  ]}
+                >
+                  Chill Dark Water
+                </Text>
+              </TouchableOpacity>
+            </View>
           </View>
-        </ScrollView>
-      )}
+        </Modal>
 
-      {screen === 'help' && (
-        <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
-          <View style={styles.subHeader}>
-            <TouchableOpacity
-              onPress={() => setScreen('settings')}
-              style={[styles.iconBtn, { backgroundColor: t.surface, borderColor: t.border }]}
-              accessibilityLabel="Back"
-            >
-              <ArrowLeft size={20} color={t.text} />
-            </TouchableOpacity>
-            <Text style={[styles.subHeaderTitle, { color: t.text }]}>Help Center</Text>
-            <View style={styles.iconSpacer} />
-          </View>
-
-          {[
-            {
-              title: 'Timer & Repeat Vibration',
-              summary: 'Each 1 cup adds +20 minutes; vibrates and alerts when not drunk yet with 5m escalation.',
-              detail:
-                'Logging 1 cup adds 20 minutes to the timer and stops vibration once logged. Once the timer ends and you still have not drunk water, the phone vibrates and alerts you to drink water, repeats every configured interval (e.g. 60s), and escalates every 5 minutes until you log a drink.',
-            },
-            {
-              title: 'Today Target & Past Day Checklist',
-              summary: 'Latest today target drives Cups Drunk; past day items stay locked as Not Drunk.',
-              detail:
-                'When Use Target Checklist is selected, Cups Drunk uses your latest today target without stacking older items. Items from past dates remain locked and marked as Not Drunk.',
-            },
-            {
-              title: 'Managing History Logs',
-              summary: 'Select one or all logs in History and delete them.',
-              detail:
-                'On the History screen, tap a checkbox or long-press an entry, use Select All if needed, and tap Delete.',
-            },
-          ].map((guide) => (
-            <TouchableOpacity
-              key={guide.title}
-              style={[styles.card, { backgroundColor: t.surface, borderColor: t.border }]}
-              onPress={() => setHelpModalItem(guide)}
-            >
+        <Modal
+          visible={Boolean(helpModalItem)}
+          transparent
+          animationType="fade"
+          onRequestClose={() => setHelpModalItem(null)}
+        >
+          <View style={styles.modalBackdrop}>
+            <View style={[styles.modalCard, { backgroundColor: t.surface, borderColor: t.border }]}>
               <View style={styles.rowBetween}>
-                <Text style={[styles.cardHeading, { color: t.text }]}>{guide.title}</Text>
-                <ChevronRight size={18} color={t.primary} />
+                <Text style={[styles.cardHeading, { color: t.text }]}>{helpModalItem?.title}</Text>
+                <TouchableOpacity onPress={() => setHelpModalItem(null)}>
+                  <X size={20} color={t.subtext} />
+                </TouchableOpacity>
               </View>
-              <Text style={[styles.bodyText, { color: t.subtext, marginTop: 6 }]}>{guide.summary}</Text>
-            </TouchableOpacity>
-          ))}
-        </ScrollView>
-      )}
-
-      {screen === 'about' && (
-        <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
-          <View style={styles.subHeader}>
-            <TouchableOpacity
-              onPress={() => setScreen('settings')}
-              style={[styles.iconBtn, { backgroundColor: t.surface, borderColor: t.border }]}
-              accessibilityLabel="Back"
-            >
-              <ArrowLeft size={20} color={t.text} />
-            </TouchableOpacity>
-            <Text style={[styles.subHeaderTitle, { color: t.text }]}>About</Text>
-            <View style={styles.iconSpacer} />
-          </View>
-
-          <View style={[styles.card, { backgroundColor: t.surface, borderColor: t.border }]}>
-            <Text style={[styles.cardHeading, { color: t.text }]}>Tubig Time</Text>
-            <Text style={[styles.bodyText, { color: t.subtext, marginTop: 6 }]}>
-              Daily hydration tracker with weather-based targets, today-focused checklists, intake
-              history management, Soft Aqua and Deep Ocean themes, silent-safe repeat vibration
-              alerts, and MongoDB cloud sync.
-            </Text>
-          </View>
-
-          <View style={[styles.card, { backgroundColor: t.surface, borderColor: t.border }]}>
-            <Text style={[styles.cardHeading, { color: t.text }]}>Measurement & Alert Standards</Text>
-            <Text style={[styles.bodyText, { color: t.subtext, marginTop: 6 }]}>
-              • 1 Cup = 250 ml{'\n'}• +20 minutes pause added per 1 cup logged{'\n'}• Repeat
-              vibration & need-water alert + 5-minute escalation until next drink
-            </Text>
-          </View>
-        </ScrollView>
-      )}
-
-      <Modal
-        visible={themeModalVisible}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setThemeModalVisible(false)}
-      >
-        <View style={styles.modalBackdrop}>
-          <View style={[styles.modalCard, { backgroundColor: t.surface, borderColor: t.border }]}>
-            <View style={styles.rowBetween}>
-              <Text style={[styles.cardHeading, { color: t.text }]}>Water Theme</Text>
-              <TouchableOpacity onPress={() => setThemeModalVisible(false)}>
-                <X size={20} color={t.subtext} />
+              <Text style={[styles.bodyText, { color: t.subtext, marginTop: 10 }]}>
+                {helpModalItem?.detail}
+              </Text>
+              <TouchableOpacity
+                style={[styles.primaryBtn, { backgroundColor: t.primary, marginTop: 16 }]}
+                onPress={() => setHelpModalItem(null)}
+              >
+                <Text style={styles.primaryBtnText}>Close</Text>
               </TouchableOpacity>
             </View>
-
-            <TouchableOpacity
-              style={[
-                styles.themeOptionBtn,
-                { backgroundColor: themeKey === 'softAqua' ? t.primary : t.surfaceAlt },
-              ]}
-              onPress={() => {
-                setThemeKey('softAqua');
-                setThemeModalVisible(false);
-                syncToBackend({ themeMode: 'aqua' });
-              }}
-            >
-              <Text
-                style={[
-                  styles.themeOptionTitle,
-                  { color: themeKey === 'softAqua' ? '#FFFFFF' : t.text },
-                ]}
-              >
-                Soft Aqua
-              </Text>
-              <Text
-                style={[
-                  styles.themeOptionSub,
-                  { color: themeKey === 'softAqua' ? '#E0F2FE' : t.subtext },
-                ]}
-              >
-                Fresh & Bright
-              </Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={[
-                styles.themeOptionBtn,
-                { backgroundColor: themeKey === 'deepOcean' ? t.primary : t.surfaceAlt },
-              ]}
-              onPress={() => {
-                setThemeKey('deepOcean');
-                setThemeModalVisible(false);
-                syncToBackend({ themeMode: 'deepOcean' });
-              }}
-            >
-              <Text
-                style={[
-                  styles.themeOptionTitle,
-                  { color: themeKey === 'deepOcean' ? '#FFFFFF' : t.text },
-                ]}
-              >
-                Deep Ocean
-              </Text>
-              <Text
-                style={[
-                  styles.themeOptionSub,
-                  { color: themeKey === 'deepOcean' ? '#E0F2FE' : t.subtext },
-                ]}
-              >
-                Chill Dark Water
-              </Text>
-            </TouchableOpacity>
           </View>
-        </View>
-      </Modal>
+        </Modal>
 
-      <Modal
-        visible={Boolean(helpModalItem)}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setHelpModalItem(null)}
-      >
-        <View style={styles.modalBackdrop}>
-          <View style={[styles.modalCard, { backgroundColor: t.surface, borderColor: t.border }]}>
-            <View style={styles.rowBetween}>
-              <Text style={[styles.cardHeading, { color: t.text }]}>{helpModalItem?.title}</Text>
-              <TouchableOpacity onPress={() => setHelpModalItem(null)}>
-                <X size={20} color={t.subtext} />
-              </TouchableOpacity>
-            </View>
-            <Text style={[styles.bodyText, { color: t.subtext, marginTop: 10 }]}>
-              {helpModalItem?.detail}
+        <View style={[styles.bottomBar, { backgroundColor: t.navBg, borderColor: t.border }]}>
+          <TouchableOpacity
+            style={styles.navItem}
+            onPress={() => setScreen('home')}
+            accessibilityLabel="Home"
+          >
+            <Home size={20} color={screen === 'home' ? t.primary : t.subtext} />
+            <Text
+              style={[
+                styles.navLabel,
+                { color: screen === 'home' ? t.primary : t.subtext },
+              ]}
+            >
+              Home
             </Text>
-            <TouchableOpacity
-              style={[styles.primaryBtn, { backgroundColor: t.primary, marginTop: 16 }]}
-              onPress={() => setHelpModalItem(null)}
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={[styles.fabBtn, { backgroundColor: goalCompleted ? t.success : t.primary }]}
+            onPress={openDrinkScreen}
+            accessibilityLabel="Add Water"
+          >
+            <Plus size={26} color="#FFFFFF" />
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={styles.navItem}
+            onPress={() => setScreen('settings')}
+            accessibilityLabel="Settings"
+          >
+            <Settings size={20} color={screen === 'settings' ? t.primary : t.subtext} />
+            <Text
+              style={[
+                styles.navLabel,
+                { color: screen === 'settings' ? t.primary : t.subtext },
+              ]}
             >
-              <Text style={styles.primaryBtnText}>Close</Text>
-            </TouchableOpacity>
-          </View>
+              Settings
+            </Text>
+          </TouchableOpacity>
         </View>
-      </Modal>
-
-      <View style={[styles.bottomBar, { backgroundColor: t.navBg, borderColor: t.border }]}>
-        <TouchableOpacity
-          style={styles.navItem}
-          onPress={() => setScreen('home')}
-          accessibilityLabel="Home"
-        >
-          <Home size={20} color={screen === 'home' ? t.primary : t.subtext} />
-          <Text
-            style={[
-              styles.navLabel,
-              { color: screen === 'home' ? t.primary : t.subtext },
-            ]}
-          >
-            Home
-          </Text>
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          style={[styles.fabBtn, { backgroundColor: t.primary }]}
-          onPress={openDrinkScreen}
-          accessibilityLabel="Add Water"
-        >
-          <Plus size={26} color="#FFFFFF" />
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          style={styles.navItem}
-          onPress={() => setScreen('settings')}
-          accessibilityLabel="Settings"
-        >
-          <Settings size={20} color={screen === 'settings' ? t.primary : t.subtext} />
-          <Text
-            style={[
-              styles.navLabel,
-              { color: screen === 'settings' ? t.primary : t.subtext },
-            ]}
-          >
-            Settings
-          </Text>
-        </TouchableOpacity>
-      </View>
-    </SafeAreaView>
+      </SafeAreaView>
+    </SafeAreaProvider>
   );
 }
 
@@ -2271,6 +2947,21 @@ const styles = StyleSheet.create({
     borderRadius: 14,
     borderWidth: 1,
     marginBottom: 10,
+  },
+  soundPickerBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    padding: 12,
+    borderRadius: 12,
+    borderWidth: 1,
+  },
+  refRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 7,
+    borderBottomWidth: 1,
   },
   modalBackdrop: {
     flex: 1,
