@@ -69,9 +69,14 @@ try {
 
 const CUP_ML = 250;
 const PAUSE_MINUTES_PER_CUP = 20;
+const ONE_MINUTE_SEC = 60;
 const FIVE_MINUTES_MS = 5 * 60 * 1000;
-const VIBRATION_CHANNEL_ID = 'tubig-time-vibration-v6';
-const VIBRATION_PATTERN = [0, 800, 250, 800, 250, 900];
+const VIBRATION_CHANNEL_ID = 'tubig-time-vibration-v7';
+// ~60 seconds total cycle (~1 minute sustained pulses + intervals)
+const VIBRATION_PATTERN = [
+  0, 3000, 3000, 3000, 3000, 3000, 3000, 3000, 3000, 3000,
+  3000, 3000, 3000, 3000, 3000, 3000, 3000, 3000, 3000, 3000,
+];
 const LOCAL_STATE_KEY = '@tubig_time_persisted_state_v1';
 
 const DEFAULT_LATITUDE = 6.9214;
@@ -94,31 +99,31 @@ const ALARM_SOUND_OPTIONS = [
   {
     id: 'default_alarm',
     name: 'Classic Alarm',
-    subtitle: 'System alarm tone + synced vibration',
-    channelId: 'tubig-time-alarm-classic-v6',
+    subtitle: 'Alarm tone + 1m vibe',
+    channelId: 'tubig-time-alarm-classic-v7',
   },
   {
     id: 'morning_chime',
     name: 'Morning Chime',
-    subtitle: 'Crisp wake-up alarm chime + synced vibration',
-    channelId: 'tubig-time-alarm-chime-v6',
+    subtitle: 'Chime + 1m vibe',
+    channelId: 'tubig-time-alarm-chime-v7',
   },
   {
     id: 'urgent_bell',
     name: 'Urgent Alarm Bell',
-    subtitle: 'High-priority repeat alarm tone + synced vibration',
-    channelId: 'tubig-time-alarm-bell-v6',
+    subtitle: 'Bell + 1m vibe',
+    channelId: 'tubig-time-alarm-bell-v7',
   },
   {
     id: 'gentle_wake',
     name: 'Gentle Radar',
-    subtitle: 'Steady hydration wake alert + synced vibration',
-    channelId: 'tubig-time-alarm-radar-v6',
+    subtitle: 'Radar + 1m vibe',
+    channelId: 'tubig-time-alarm-radar-v7',
   },
   {
     id: 'silent',
     name: 'Silent (Vibrate Only)',
-    subtitle: 'No sound, vibrates even on silent mode',
+    subtitle: 'Vibrate only',
     channelId: VIBRATION_CHANNEL_ID,
   },
 ];
@@ -299,7 +304,7 @@ function triggerStrongVibration({ enabled }) {
       if (Platform.OS === 'android') {
         Vibration.vibrate(VIBRATION_PATTERN, false);
       } else {
-        Vibration.vibrate([0, 700, 250, 700], false);
+        Vibration.vibrate([0, 3000, 1500, 3000], false);
       }
     }
   } catch (_err) {
@@ -573,8 +578,8 @@ export default function App() {
   const [vibrationEnabled, setVibrationEnabled] = useState(true);
   const [selectedSoundId, setSelectedSoundId] = useState('default_alarm');
   const [phoneMutedMode, setPhoneMutedMode] = useState(false);
-  const [buzzIntervalSec, setBuzzIntervalSec] = useState(60);
-  const [buzzInput, setBuzzInput] = useState('60');
+  const [buzzIntervalSec, setBuzzIntervalSec] = useState(ONE_MINUTE_SEC);
+  const [buzzInput, setBuzzInput] = useState(String(ONE_MINUTE_SEC));
   const [pauseRemainingSec, setPauseRemainingSec] = useState(0);
   const [awaitingDrinkAlert, setAwaitingDrinkAlert] = useState(true);
 
@@ -673,8 +678,8 @@ export default function App() {
     await fireImmediateAlarmNotification(selectedSoundOption, useVibrationOnly);
     showAlertMessage(
       !hasDrunkToday
-        ? `Need Water! (${selectedSoundOption.name} + Vibration) Log a cup to stop vibration.`
-        : `Time to Drink! (${selectedSoundOption.name} + Vibration) Log a cup to stop vibration.`
+        ? `Need Water! (${selectedSoundOption.name} + ~1m Vibe) Log a cup to stop vibration.`
+        : `Time to Drink! (${selectedSoundOption.name} + ~1m Vibe) Log a cup to stop vibration.`
     );
   }, [goalCompleted, hasDrunkToday, vibrationEnabled, phoneMutedMode, selectedSoundOption]);
 
@@ -1277,7 +1282,7 @@ export default function App() {
     const parsed = Number(buzzInput.trim());
     if (!Number.isFinite(parsed) || parsed < 10) {
       showAlertMessage(
-        'Invalid Interval: Enter the interval in seconds (minimum 10s, e.g. 60s).'
+        'Invalid Interval: Enter the interval in seconds (minimum 10s, default 60s = 1 minute).'
       );
       return;
     }
@@ -1458,7 +1463,7 @@ export default function App() {
                   <AlertCircle size={16} color={t.danger} />
                   <Text style={[styles.timerPillText, { color: t.danger }]}>
                     {!hasDrunkToday ? "Haven't drunk yet! " : 'Drink reminder active! '}
-                    Vibrating + {selectedSoundOption.name} until you entry a cup.
+                    Vibrating (~1m) + {selectedSoundOption.name} until you entry a cup.
                   </Text>
                 </View>
               )}
@@ -1904,10 +1909,12 @@ export default function App() {
                         },
                       ]}
                     >
-                      <View style={{ flex: 1 }}>
+                      <View style={{ flex: 1, minWidth: 0 }}>
                         <View style={styles.rowGapSmall}>
                           {isPastItem ? <Lock size={14} color={t.subtext} /> : null}
-                          <Text style={[styles.statLabel, { color: t.text }]}>{item.label}</Text>
+                          <Text style={[styles.statLabel, { color: t.text }]} numberOfLines={1}>
+                            {item.label}
+                          </Text>
                         </View>
                         <Text style={[styles.smallMeta, { color: t.subtext }]}>
                           {cupsVal} cups ({item.targetMl} ml) • {item.targetDate}
@@ -2030,7 +2037,7 @@ export default function App() {
                       },
                     ]}
                   >
-                    <View style={{ flex: 1 }}>
+                    <View style={{ flex: 1, minWidth: 0 }}>
                       <Text style={[styles.statLabel, { color: t.text }]}>
                         {cupsVal} {cupsVal === 1 ? 'cup' : 'cups'} ({mlVal} ml) • -{logPauseMin}m if deleted
                       </Text>
@@ -2075,11 +2082,15 @@ export default function App() {
               style={[styles.settingRow, { backgroundColor: t.surface, borderColor: t.border }]}
               onPress={() => setThemeModalVisible(true)}
             >
-              <View style={styles.rowGap}>
+              <View style={styles.rowGapFlex}>
                 <Palette size={20} color={t.primary} />
-                <View>
-                  <Text style={[styles.statLabel, { color: t.text }]}>Water Theme</Text>
-                  <Text style={[styles.smallMeta, { color: t.subtext }]}>Pick your water theme</Text>
+                <View style={{ flex: 1, minWidth: 0 }}>
+                  <Text style={[styles.statLabel, { color: t.text }]} numberOfLines={1}>
+                    Water Theme
+                  </Text>
+                  <Text style={[styles.smallMeta, { color: t.subtext }]} numberOfLines={1}>
+                    Pick your water theme
+                  </Text>
                 </View>
               </View>
               <View style={styles.rowGapSmall}>
@@ -2095,11 +2106,13 @@ export default function App() {
                 setScreen('snooze');
               }}
             >
-              <View style={styles.rowGap}>
+              <View style={styles.rowGapFlex}>
                 <Volume2 size={20} color={t.primary} />
-                <View>
-                  <Text style={[styles.statLabel, { color: t.text }]}>Drink Snooze & Alarm Sound</Text>
-                  <Text style={[styles.smallMeta, { color: t.subtext }]}>
+                <View style={{ flex: 1, minWidth: 0 }}>
+                  <Text style={[styles.statLabel, { color: t.text }]} numberOfLines={1}>
+                    Drink Snooze & Alarm Sound
+                  </Text>
+                  <Text style={[styles.smallMeta, { color: t.subtext }]} numberOfLines={1}>
                     {selectedSoundOption.name} • Repeat every {buzzIntervalSec}s
                   </Text>
                 </View>
@@ -2114,11 +2127,15 @@ export default function App() {
               style={[styles.settingRow, { backgroundColor: t.surface, borderColor: t.border }]}
               onPress={() => setScreen('help')}
             >
-              <View style={styles.rowGap}>
+              <View style={styles.rowGapFlex}>
                 <HelpCircle size={20} color={t.primary} />
-                <View>
-                  <Text style={[styles.statLabel, { color: t.text }]}>Help Center</Text>
-                  <Text style={[styles.smallMeta, { color: t.subtext }]}>Guides and common questions</Text>
+                <View style={{ flex: 1, minWidth: 0 }}>
+                  <Text style={[styles.statLabel, { color: t.text }]} numberOfLines={1}>
+                    Help Center
+                  </Text>
+                  <Text style={[styles.smallMeta, { color: t.subtext }]} numberOfLines={1}>
+                    Guides and common questions
+                  </Text>
                 </View>
               </View>
               <ChevronRight size={18} color={t.subtext} />
@@ -2128,11 +2145,13 @@ export default function App() {
               style={[styles.settingRow, { backgroundColor: t.surface, borderColor: t.border }]}
               onPress={() => setScreen('about')}
             >
-              <View style={styles.rowGap}>
+              <View style={styles.rowGapFlex}>
                 <Info size={20} color={t.primary} />
-                <View>
-                  <Text style={[styles.statLabel, { color: t.text }]}>About</Text>
-                  <Text style={[styles.smallMeta, { color: t.subtext }]}>
+                <View style={{ flex: 1, minWidth: 0 }}>
+                  <Text style={[styles.statLabel, { color: t.text }]} numberOfLines={1}>
+                    About
+                  </Text>
+                  <Text style={[styles.smallMeta, { color: t.subtext }]} numberOfLines={1}>
                     Measurement & Alert Standards, app info
                   </Text>
                 </View>
@@ -2158,7 +2177,7 @@ export default function App() {
 
             <View style={[styles.card, { backgroundColor: t.surface, borderColor: t.border }]}>
               <View style={styles.rowBetween}>
-                <View style={{ flex: 1, paddingRight: 12 }}>
+                <View style={{ flex: 1, minWidth: 0, paddingRight: 12 }}>
                   <Text style={[styles.cardHeading, { color: t.text }]}>Hydration Alarm & Vibration</Text>
                   <Text style={[styles.bodyText, { color: t.subtext, marginTop: 4 }]}>
                     Does not stop on back or leaving the app—only stops once you enter a cup or reach target.
@@ -2194,12 +2213,18 @@ export default function App() {
                 ]}
                 onPress={() => setSoundModalVisible(true)}
               >
-                <View style={styles.rowGap}>
+                <View style={styles.rowGapFlex}>
                   <Bell size={20} color={t.primary} />
-                  <View>
-                    <Text style={[styles.statLabel, { color: t.text }]}>Alarm Sound Choice</Text>
-                    <Text style={[styles.smallMeta, { color: t.subtext }]}>
-                      {selectedSoundOption.name} — {selectedSoundOption.subtitle}
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text style={[styles.statLabel, { color: t.text }]} numberOfLines={1}>
+                      Alarm Sound Choice
+                    </Text>
+                    <Text
+                      style={[styles.smallMeta, { color: t.subtext }]}
+                      numberOfLines={1}
+                      ellipsizeMode="tail"
+                    >
+                      {`${selectedSoundOption.name} — ${selectedSoundOption.subtitle}`}
                     </Text>
                   </View>
                 </View>
@@ -2217,19 +2242,19 @@ export default function App() {
                   },
                 ]}
               >
-                <View style={{ flex: 1, paddingRight: 12 }}>
+                <View style={{ flex: 1, minWidth: 0, paddingRight: 12 }}>
                   <View style={styles.rowGapSmall}>
                     {phoneMutedMode ? (
                       <VolumeX size={16} color={t.warning} />
                     ) : (
                       <Volume2 size={16} color={t.primary} />
                     )}
-                    <Text style={[styles.statLabel, { color: t.text }]}>
+                    <Text style={[styles.statLabel, { color: t.text }]} numberOfLines={1}>
                       Phone Muted / Vibrate-Only Mode
                     </Text>
                   </View>
                   <Text style={[styles.smallMeta, { color: t.subtext }]}>
-                    Vibration stays active regardless of silent mode; turn ON to suppress notification sound.
+                    Vibration stays active; turn ON to suppress notification sound.
                   </Text>
                 </View>
                 <Switch
@@ -2302,7 +2327,7 @@ export default function App() {
                 title: 'Vibration Stays Until You Entry a Cup',
                 summary: 'Does not stop on back or leaving the app; stops on cup entry.',
                 detail:
-                  'Vibration continues even when pressing back, switching screens, or leaving the app—stopping only once you entry/log a cup or reach your daily Cups Drunk limit.',
+                  'Vibration continues (~1m cycle) even when pressing back, switching screens, or leaving the app—stopping only once you entry/log a cup or reach your daily Cups Drunk limit.',
               },
               {
                 title: 'Current Weather (Locked for the Day)',
@@ -2323,7 +2348,9 @@ export default function App() {
                 onPress={() => setHelpModalItem(guide)}
               >
                 <View style={styles.rowBetween}>
-                  <Text style={[styles.cardHeading, { color: t.text }]}>{guide.title}</Text>
+                  <Text style={[styles.cardHeading, { color: t.text, flex: 1, paddingRight: 8 }]}>
+                    {guide.title}
+                  </Text>
                   <ChevronRight size={18} color={t.primary} />
                 </View>
                 <Text style={[styles.bodyText, { color: t.subtext, marginTop: 6 }]}>{guide.summary}</Text>
@@ -2350,7 +2377,7 @@ export default function App() {
               <Text style={[styles.cardHeading, { color: t.text }]}>Tubig Time</Text>
               <Text style={[styles.bodyText, { color: t.subtext, marginTop: 6 }]}>
                 Daily hydration tracker with locked current Open-Meteo weather targets, persistent
-                intake logs, selectable alarm clock sounds, persistent vibration alerts until you
+                intake logs, selectable alarm clock sounds, persistent ~1m vibration alerts until you
                 entry a cup, and Cups Drunk limit controls.
               </Text>
             </View>
@@ -2361,7 +2388,7 @@ export default function App() {
               </Text>
               <Text style={[styles.bodyText, { color: t.subtext, marginTop: 6, marginBottom: 8 }]}>
                 • +20 minutes pause added per 1 cup (250 ml) logged{'\n'}• Deleting history logs
-                subtracts their corresponding pause time{'\n'}• Vibration does not stop on back or
+                subtracts their corresponding pause time{'\n'}• Vibration (~1m cycle) does not stop on back or
                 leaving the app—only stops when you entry a cup or reach target{'\n'}• Alert and
                 vibration trigger together even when not on silent mode
               </Text>
@@ -2419,8 +2446,9 @@ export default function App() {
                       <Text
                         style={[
                           styles.themeOptionTitle,
-                          { color: isSelected ? '#FFFFFF' : t.text },
+                          { color: isSelected ? '#FFFFFF' : t.text, flex: 1, paddingRight: 8 },
                         ]}
+                        numberOfLines={1}
                       >
                         {option.name}
                       </Text>
@@ -2431,6 +2459,7 @@ export default function App() {
                         styles.themeOptionSub,
                         { color: isSelected ? '#E0F2FE' : t.subtext },
                       ]}
+                      numberOfLines={1}
                     >
                       {option.subtitle}
                     </Text>
@@ -2526,7 +2555,9 @@ export default function App() {
           <View style={styles.modalBackdrop}>
             <View style={[styles.modalCard, { backgroundColor: t.surface, borderColor: t.border }]}>
               <View style={styles.rowBetween}>
-                <Text style={[styles.cardHeading, { color: t.text }]}>{helpModalItem?.title}</Text>
+                <Text style={[styles.cardHeading, { color: t.text, flex: 1, paddingRight: 8 }]}>
+                  {helpModalItem?.title}
+                </Text>
                 <TouchableOpacity onPress={() => setHelpModalItem(null)}>
                   <X size={20} color={t.subtext} />
                 </TouchableOpacity>
@@ -2649,6 +2680,13 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
+  },
+  rowGapFlex: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    flex: 1,
+    minWidth: 0,
   },
   rowGapSmall: {
     flexDirection: 'row',
@@ -2947,6 +2985,7 @@ const styles = StyleSheet.create({
     borderRadius: 14,
     borderWidth: 1,
     marginBottom: 10,
+    gap: 10,
   },
   soundPickerBox: {
     flexDirection: 'row',
@@ -2955,6 +2994,7 @@ const styles = StyleSheet.create({
     padding: 12,
     borderRadius: 12,
     borderWidth: 1,
+    gap: 10,
   },
   refRow: {
     flexDirection: 'row',
