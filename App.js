@@ -573,8 +573,13 @@ export default function App() {
   const [themeModalVisible, setThemeModalVisible] = useState(false);
   const [helpModalItem, setHelpModalItem] = useState(null);
 
+  const pauseEndAtMsRef = useRef(0);
   const lastEscalationFiveMinRef = useRef(0);
   const hasLoadedInitialStateRef = useRef(false);
+
+  useEffect(() => {
+    pauseEndAtMsRef.current = pauseEndAtMs;
+  }, [pauseEndAtMs]);
 
   const todayLogs = useMemo(
     () => logs.filter((item) => item.dateKey === getTodayKey()),
@@ -840,10 +845,12 @@ export default function App() {
           );
           if (remainingAfterElapsed > 0) {
             setPauseEndAtMs(localSaved.pauseEndAtMs);
+            pauseEndAtMsRef.current = localSaved.pauseEndAtMs;
             setPauseRemainingSec(remainingAfterElapsed);
             setTimerExpiredAlertActive(false);
           } else {
             setPauseEndAtMs(0);
+            pauseEndAtMsRef.current = 0;
             setPauseRemainingSec(0);
             setTimerExpiredAlertActive(localSaved.vibrationEnabled !== false);
           }
@@ -856,11 +863,14 @@ export default function App() {
             Number(localSaved.pauseRemainingSec) - elapsedSec
           );
           if (remainingAfterElapsed > 0) {
-            setPauseEndAtMs(Date.now() + remainingAfterElapsed * 1000);
+            const computedEnd = Date.now() + remainingAfterElapsed * 1000;
+            setPauseEndAtMs(computedEnd);
+            pauseEndAtMsRef.current = computedEnd;
             setPauseRemainingSec(remainingAfterElapsed);
             setTimerExpiredAlertActive(false);
           } else {
             setPauseEndAtMs(0);
+            pauseEndAtMsRef.current = 0;
             setPauseRemainingSec(0);
             setTimerExpiredAlertActive(localSaved.vibrationEnabled !== false);
           }
@@ -962,8 +972,10 @@ export default function App() {
   useEffect(() => {
     if (goalCompleted) {
       setPauseEndAtMs(0);
+      pauseEndAtMsRef.current = 0;
       setPauseRemainingSec(0);
       setTimerExpiredAlertActive(false);
+      lastEscalationFiveMinRef.current = 0;
       stopVibrationAlert();
       clearScheduledHydrationAlerts();
     }
@@ -971,13 +983,14 @@ export default function App() {
 
   useEffect(() => {
     if (!AppState || typeof AppState.addEventListener !== 'function') return undefined;
+
     const sub = AppState.addEventListener('change', (nextState) => {
       if (nextState === 'background' || nextState === 'inactive') {
         if (vibrationEnabled && !goalCompleted) {
           const remainingNow =
-            pauseEndAtMs > Date.now()
-              ? Math.ceil((pauseEndAtMs - Date.now()) / 1000)
-              : pauseRemainingSec;
+            pauseEndAtMsRef.current > Date.now()
+              ? Math.ceil((pauseEndAtMsRef.current - Date.now()) / 1000)
+              : 0;
           const delaySec = remainingNow > 0 ? remainingNow : MAIN_INTERVAL_SEC;
           scheduleBackgroundHydrationCycle(
             delaySec,
@@ -989,50 +1002,52 @@ export default function App() {
         }
       } else if (nextState === 'active') {
         const remainingNow =
-          pauseEndAtMs > Date.now()
-            ? Math.ceil((pauseEndAtMs - Date.now()) / 1000)
+          pauseEndAtMsRef.current > Date.now()
+            ? Math.ceil((pauseEndAtMsRef.current - Date.now()) / 1000)
             : 0;
         setPauseRemainingSec(remainingNow);
 
         if (remainingNow > 0) {
           setTimerExpiredAlertActive(false);
           stopVibrationAlert();
-        } else if (pauseEndAtMs > 0 && !goalCompleted && vibrationEnabled) {
+        } else if (pauseEndAtMsRef.current > 0 && !goalCompleted && vibrationEnabled) {
           setPauseEndAtMs(0);
+          pauseEndAtMsRef.current = 0;
           setTimerExpiredAlertActive(true);
           triggerOneMinuteVibration({ enabled: true });
         }
       }
     });
+
     return () => {
       if (sub && typeof sub.remove === 'function') {
         sub.remove();
       }
     };
-  }, [
-    vibrationEnabled,
-    goalCompleted,
-    pauseEndAtMs,
-    pauseRemainingSec,
-    phoneMutedMode,
-  ]);
+  }, [vibrationEnabled, goalCompleted, phoneMutedMode]);
 
   useEffect(() => {
     if (pauseRemainingSec <= 0 || goalCompleted) return;
 
     const timer = setInterval(() => {
-      setPauseRemainingSec((prev) => {
-        if (prev <= 1) {
-          setPauseEndAtMs(0);
-          if (!goalCompleted && vibrationEnabled) {
-            setTimerExpiredAlertActive(true);
-            lastEscalationFiveMinRef.current = Date.now();
-            emitNeedWaterAlert();
-          }
-          return 0;
+      const remainingNow =
+        pauseEndAtMsRef.current > Date.now()
+          ? Math.max(0, Math.ceil((pauseEndAtMsRef.current - Date.now()) / 1000))
+          : Math.max(0, pauseRemainingSec - 1);
+
+      if (remainingNow <= 0) {
+        clearInterval(timer);
+        setPauseEndAtMs(0);
+        pauseEndAtMsRef.current = 0;
+        setPauseRemainingSec(0);
+        if (!goalCompleted && vibrationEnabled) {
+          setTimerExpiredAlertActive(true);
+          lastEscalationFiveMinRef.current = Date.now();
+          emitNeedWaterAlert();
         }
-        return prev - 1;
-      });
+      } else {
+        setPauseRemainingSec(remainingNow);
+      }
     }, 1000);
 
     return () => clearInterval(timer);
@@ -1122,6 +1137,7 @@ export default function App() {
     clearScheduledHydrationAlerts();
     setLogs(nextLogs);
     setPauseEndAtMs(nextPauseEnd);
+    pauseEndAtMsRef.current = nextPauseEnd;
     setPauseRemainingSec(nextPauseSec);
     setTimerExpiredAlertActive(false);
     lastEscalationFiveMinRef.current = 0;
@@ -1270,8 +1286,8 @@ export default function App() {
       .reduce((sum, item) => sum + Number(item.amount || 0), 0);
 
     const currentRemaining =
-      pauseEndAtMs > Date.now()
-        ? Math.ceil((pauseEndAtMs - Date.now()) / 1000)
+      pauseEndAtMsRef.current > Date.now()
+        ? Math.ceil((pauseEndAtMsRef.current - Date.now()) / 1000)
         : pauseRemainingSec;
     const nextPauseSec = Math.max(0, currentRemaining - deletedSeconds);
     const nextPauseEnd = nextPauseSec > 0 ? Date.now() + nextPauseSec * 1000 : 0;
@@ -1280,6 +1296,7 @@ export default function App() {
     setSelectedIds([]);
     setSelectionMode(false);
     setPauseEndAtMs(nextPauseEnd);
+    pauseEndAtMsRef.current = nextPauseEnd;
     setPauseRemainingSec(nextPauseSec);
 
     const stillGoalFull = nextTodayMl >= activeGoalMl && activeGoalMl > 0;
@@ -1322,8 +1339,8 @@ export default function App() {
     setBuzzIntervalSec(cleanSec);
     if (vibrationEnabled && !goalCompleted) {
       const remainingNow =
-        pauseEndAtMs > Date.now()
-          ? Math.ceil((pauseEndAtMs - Date.now()) / 1000)
+        pauseEndAtMsRef.current > Date.now()
+          ? Math.ceil((pauseEndAtMsRef.current - Date.now()) / 1000)
           : pauseRemainingSec;
       scheduleBackgroundHydrationCycle(
         remainingNow > 0 ? remainingNow : MAIN_INTERVAL_SEC,
@@ -2198,8 +2215,8 @@ export default function App() {
                       clearScheduledHydrationAlerts();
                     } else {
                       const remainingNow =
-                        pauseEndAtMs > Date.now()
-                          ? Math.ceil((pauseEndAtMs - Date.now()) / 1000)
+                        pauseEndAtMsRef.current > Date.now()
+                          ? Math.ceil((pauseEndAtMsRef.current - Date.now()) / 1000)
                           : pauseRemainingSec;
                       scheduleBackgroundHydrationCycle(
                         remainingNow > 0 ? remainingNow : MAIN_INTERVAL_SEC,
