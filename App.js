@@ -69,18 +69,30 @@ try {
 
 const CUP_ML = 250;
 const PAUSE_MINUTES_PER_CUP = 20;
+const MAIN_INTERVAL_SEC = 20 * 60;
+const RETRY_INTERVAL_SEC = 5 * 60;
+const RETRY_COUNT = 6;
 const ONE_MINUTE_SEC = 60;
 const FIVE_MINUTES_MS = 5 * 60 * 1000;
-const VIBRATION_CHANNEL_ID = 'tubig-time-vibration-v11';
 
-// Strong sustained vibration pattern (~15s burst per OS notification, ~60s continuous in foreground)
-const BACKGROUND_VIBRATION_PATTERN = [
-  0, 1500, 400, 1500, 400, 1500, 400, 1500, 400, 1500, 400, 1500, 400, 1500,
-];
-const FOREGROUND_VIBRATION_PATTERN = [
-  0, 3000, 2000, 3000, 2000, 3000, 2000, 3000, 2000, 3000, 2000, 3000, 2000,
-  3000, 2000, 3000, 2000, 3000, 2000, 3000, 2000, 3000, 2000, 3000,
-];
+const VIBRATION_CHANNEL_ID = 'tubig-time-vibe-v13';
+
+// ~1 minute (60,000 ms) vibration pattern: [wait, vibrate, pause, vibrate, ...]
+const ONE_MINUTE_VIBRATION_PATTERN = (() => {
+  const pattern = [0];
+  let elapsed = 0;
+  while (elapsed < 60000) {
+    const pulse = Math.min(1200, 60000 - elapsed);
+    pattern.push(pulse);
+    elapsed += pulse;
+    if (elapsed < 60000) {
+      const gap = Math.min(400, 60000 - elapsed);
+      pattern.push(gap);
+      elapsed += gap;
+    }
+  }
+  return pattern;
+})();
 
 const LOCAL_STATE_KEY = '@tubig_time_persisted_state_v2';
 const DEVICE_ID_KEY = '@tubig_time_device_id_v1';
@@ -99,39 +111,6 @@ const CUP_ML_REFERENCE = [
   { cups: 8, ml: 2000 },
   { cups: 9, ml: 2250 },
   { cups: 10, ml: 2500 },
-];
-
-const ALARM_SOUND_OPTIONS = [
-  {
-    id: 'default_alarm',
-    name: 'Classic Alarm',
-    subtitle: 'Alarm tone + 1m vibe',
-    channelId: 'tubig-time-alarm-classic-v11',
-  },
-  {
-    id: 'morning_chime',
-    name: 'Morning Chime',
-    subtitle: 'Chime + 1m vibe',
-    channelId: 'tubig-time-alarm-chime-v11',
-  },
-  {
-    id: 'urgent_bell',
-    name: 'Urgent Alarm Bell',
-    subtitle: 'Bell + 1m vibe',
-    channelId: 'tubig-time-alarm-bell-v11',
-  },
-  {
-    id: 'gentle_wake',
-    name: 'Gentle Radar',
-    subtitle: 'Radar + 1m vibe',
-    channelId: 'tubig-time-alarm-radar-v11',
-  },
-  {
-    id: 'silent',
-    name: 'Silent (Vibrate Only)',
-    subtitle: 'Vibrate only',
-    channelId: VIBRATION_CHANNEL_ID,
-  },
 ];
 
 const API_BASE_URL =
@@ -313,27 +292,20 @@ function stopVibrationAlert() {
   }
 }
 
-function triggerStrongVibration({ enabled }) {
+function triggerOneMinuteVibration({ enabled }) {
   if (Platform.OS === 'web') return;
   if (!enabled) return;
 
   try {
+    if (Vibration && typeof Vibration.cancel === 'function') {
+      Vibration.cancel();
+    }
     if (Vibration && typeof Vibration.vibrate === 'function') {
-      if (Platform.OS === 'android') {
-        Vibration.vibrate(FOREGROUND_VIBRATION_PATTERN, false);
-      } else {
-        Vibration.vibrate([0, 3000, 1500, 3000], false);
-      }
+      Vibration.vibrate(ONE_MINUTE_VIBRATION_PATTERN, false);
     }
   } catch (_err) {
     // Silent fallback
   }
-}
-
-function getSelectedAlarmOption(soundId) {
-  return (
-    ALARM_SOUND_OPTIONS.find((item) => item.id === soundId) || ALARM_SOUND_OPTIONS[0]
-  );
 }
 
 function mapThemeModeToKey(themeMode) {
@@ -364,31 +336,18 @@ async function initNotificationSystem() {
       typeof Notifications.setNotificationChannelAsync === 'function'
     ) {
       await Notifications.setNotificationChannelAsync(VIBRATION_CHANNEL_ID, {
-        name: 'Tubig Time Vibration v11',
+        name: 'Tubig Time Alarm & Vibration',
         importance: Notifications.AndroidImportance.MAX,
-        vibrationPattern: BACKGROUND_VIBRATION_PATTERN,
+        vibrationPattern: [0, 1200, 400, 1200, 400, 1200],
         enableVibrate: true,
-        sound: null,
+        sound: 'default',
         lockscreenVisibility: Notifications.AndroidNotificationVisibility?.PUBLIC ?? 1,
         bypassDnd: true,
+        audioAttributes: {
+          usage: Notifications.AndroidAudioUsage?.ALARM ?? 4,
+          contentType: Notifications.AndroidAudioContentType?.SONIFICATION ?? 4,
+        },
       });
-
-      for (const option of ALARM_SOUND_OPTIONS) {
-        if (option.id === 'silent') continue;
-        await Notifications.setNotificationChannelAsync(option.channelId, {
-          name: `Tubig Time - ${option.name} v11`,
-          importance: Notifications.AndroidImportance.MAX,
-          sound: 'default',
-          vibrationPattern: BACKGROUND_VIBRATION_PATTERN,
-          enableVibrate: true,
-          lockscreenVisibility: Notifications.AndroidNotificationVisibility?.PUBLIC ?? 1,
-          bypassDnd: true,
-          audioAttributes: {
-            usage: Notifications.AndroidAudioUsage?.ALARM ?? 4,
-            contentType: Notifications.AndroidAudioContentType?.SONIFICATION ?? 4,
-          },
-        });
-      }
     }
 
     if (
@@ -405,23 +364,20 @@ async function initNotificationSystem() {
   }
 }
 
-async function fireImmediateAlarmNotification(soundOption, isMutedMode) {
+async function fireImmediateAlarmNotification(isMutedMode) {
   if (!Notifications || Platform.OS === 'web') return;
   try {
     if (typeof Notifications.scheduleNotificationAsync !== 'function') return;
-    const useSilentChannel = isMutedMode || soundOption.id === 'silent';
-    const targetChannelId = useSilentChannel
-      ? VIBRATION_CHANNEL_ID
-      : soundOption.channelId;
 
     await Notifications.scheduleNotificationAsync({
       content: {
-        title: `Tubig Time (${soundOption.name})`,
-        body: 'Time is up! Drink water and log a cup now.',
-        sound: useSilentChannel ? false : 'default',
+        title: 'Tubig Time Reminder',
+        body: 'Time to drink water! Open the app and log a cup.',
+        sound: isMutedMode ? false : 'default',
         priority: Notifications.AndroidNotificationPriority?.MAX ?? 'max',
-        vibrate: BACKGROUND_VIBRATION_PATTERN,
-        ...(Platform.OS === 'android' ? { channelId: targetChannelId } : {}),
+        vibrate: ONE_MINUTE_VIBRATION_PATTERN,
+        data: { type: 'hydration_reminder' },
+        ...(Platform.OS === 'android' ? { channelId: VIBRATION_CHANNEL_ID } : {}),
       },
       trigger: null,
     });
@@ -430,12 +386,11 @@ async function fireImmediateAlarmNotification(soundOption, isMutedMode) {
   }
 }
 
-async function scheduleBackgroundHydrationAlerts(
-  targetEpochMs,
-  buzzIntervalSec,
+async function scheduleBackgroundHydrationCycle(
+  delaySeconds,
+  retryIntervalSec,
   enabled,
   isGoalFull,
-  soundOption,
   isMutedMode
 ) {
   if (!Notifications || Platform.OS === 'web') return;
@@ -447,39 +402,50 @@ async function scheduleBackgroundHydrationAlerts(
       return;
     }
 
-    const baseEpoch =
-      typeof targetEpochMs === 'number' && targetEpochMs > Date.now()
-        ? targetEpochMs
-        : Date.now() + 3000;
-    const safeBuzzMs = Math.max(15, Math.round(buzzIntervalSec)) * 1000;
-    const useSilentChannel = isMutedMode || soundOption.id === 'silent';
-    const targetChannelId = useSilentChannel
-      ? VIBRATION_CHANNEL_ID
-      : soundOption.channelId;
+    const safeDelaySec = Math.max(5, Math.floor(delaySeconds));
+    const safeRetrySec = Math.max(15, Math.floor(retryIntervalSec));
+    const triggerType = Notifications.SchedulableTriggerInputTypes?.TIME_INTERVAL;
 
-    const androidChannelProps =
-      Platform.OS === 'android' ? { channelId: targetChannelId } : {};
+    await Notifications.scheduleNotificationAsync({
+      content: {
+        title: 'Tubig Time Reminder',
+        body: 'Time to drink water! Open the app and log a cup.',
+        sound: isMutedMode ? false : 'default',
+        priority: Notifications.AndroidNotificationPriority?.MAX ?? 'max',
+        vibrate: ONE_MINUTE_VIBRATION_PATTERN,
+        data: { type: 'hydration_reminder' },
+        ...(Platform.OS === 'android' ? { channelId: VIBRATION_CHANNEL_ID } : {}),
+      },
+      trigger: triggerType
+        ? {
+            type: triggerType,
+            seconds: safeDelaySec,
+            repeats: false,
+            ...(Platform.OS === 'android' ? { channelId: VIBRATION_CHANNEL_ID } : {}),
+          }
+        : { seconds: safeDelaySec, repeats: false },
+    });
 
-    const dateTriggerType = Notifications.SchedulableTriggerInputTypes?.DATE;
-
-    // Schedule 12 exact-timestamp background notifications so Android wakes up and vibrates even with screen OFF
-    for (let i = 0; i < 12; i += 1) {
-      const fireDate = new Date(baseEpoch + i * safeBuzzMs);
+    for (let i = 1; i <= RETRY_COUNT; i += 1) {
+      const retrySec = safeDelaySec + i * safeRetrySec;
       await Notifications.scheduleNotificationAsync({
         content: {
-          title: i === 0 ? `Tubig Time (${soundOption.name})` : 'Tubig Time Reminder',
-          body:
-            i === 0
-              ? 'Time is up! Drink water and log a cup to stop vibration.'
-              : `Reminder #${i + 1}: Open Tubig Time and log a cup to stop vibration.`,
-          sound: useSilentChannel ? false : 'default',
+          title: 'Tubig Time Reminder',
+          body: 'You have not logged your water yet. Drink and log a cup now.',
+          sound: isMutedMode ? false : 'default',
           priority: Notifications.AndroidNotificationPriority?.MAX ?? 'max',
-          vibrate: BACKGROUND_VIBRATION_PATTERN,
-          ...androidChannelProps,
+          vibrate: ONE_MINUTE_VIBRATION_PATTERN,
+          data: { type: 'hydration_retry', retryIndex: i },
+          ...(Platform.OS === 'android' ? { channelId: VIBRATION_CHANNEL_ID } : {}),
         },
-        trigger: dateTriggerType
-          ? { type: dateTriggerType, date: fireDate, allowWhileIdle: true }
-          : { date: fireDate },
+        trigger: triggerType
+          ? {
+              type: triggerType,
+              seconds: retrySec,
+              repeats: false,
+              ...(Platform.OS === 'android' ? { channelId: VIBRATION_CHANNEL_ID } : {}),
+            }
+          : { seconds: retrySec, repeats: false },
       });
     }
   } catch (_err) {
@@ -597,7 +563,6 @@ export default function App() {
   const [selectionMode, setSelectionMode] = useState(false);
 
   const [vibrationEnabled, setVibrationEnabled] = useState(true);
-  const [selectedSoundId, setSelectedSoundId] = useState('default_alarm');
   const [phoneMutedMode, setPhoneMutedMode] = useState(false);
   const [buzzIntervalSec, setBuzzIntervalSec] = useState(ONE_MINUTE_SEC);
   const [buzzInput, setBuzzInput] = useState(String(ONE_MINUTE_SEC));
@@ -606,20 +571,10 @@ export default function App() {
   const [timerExpiredAlertActive, setTimerExpiredAlertActive] = useState(false);
 
   const [themeModalVisible, setThemeModalVisible] = useState(false);
-  const [soundModalVisible, setSoundModalVisible] = useState(false);
   const [helpModalItem, setHelpModalItem] = useState(null);
 
   const lastEscalationFiveMinRef = useRef(0);
   const hasLoadedInitialStateRef = useRef(false);
-
-  const selectedSoundOption = useMemo(
-    () => getSelectedAlarmOption(selectedSoundId),
-    [selectedSoundId]
-  );
-
-  useEffect(() => {
-    initNotificationSystem();
-  }, []);
 
   const todayLogs = useMemo(
     () => logs.filter((item) => item.dateKey === getTodayKey()),
@@ -685,29 +640,46 @@ export default function App() {
   const progressPercent = Math.round(progressRatio * 100);
   const goalCompleted = totalMlToday >= activeGoalMl && activeGoalMl > 0;
 
-  // Vibrate ONLY when the timer has expired (or no cup logged yet) and pauseRemainingSec is 0
   const shouldKeepVibrating =
     vibrationEnabled &&
     !goalCompleted &&
     pauseRemainingSec === 0 &&
     timerExpiredAlertActive;
 
+  useEffect(() => {
+    initNotificationSystem();
+
+    if (!Notifications || typeof Notifications.addNotificationReceivedListener !== 'function') {
+      return undefined;
+    }
+
+    const receivedSub = Notifications.addNotificationReceivedListener(() => {
+      if (vibrationEnabled && !goalCompleted) {
+        triggerOneMinuteVibration({ enabled: true });
+      }
+    });
+
+    return () => {
+      if (receivedSub && typeof receivedSub.remove === 'function') {
+        receivedSub.remove();
+      }
+    };
+  }, [vibrationEnabled, goalCompleted]);
+
   const emitNeedWaterAlert = useCallback(async () => {
     if (goalCompleted || !vibrationEnabled) {
       return;
     }
 
-    const useVibrationOnly = phoneMutedMode || selectedSoundOption.id === 'silent';
+    triggerOneMinuteVibration({ enabled: true });
 
-    triggerStrongVibration({ enabled: true });
-
-    await fireImmediateAlarmNotification(selectedSoundOption, useVibrationOnly);
+    await fireImmediateAlarmNotification(phoneMutedMode);
     showAlertMessage(
       !hasDrunkToday
-        ? `Need Water! (${selectedSoundOption.name} + ~1m Vibe) Log a cup to stop vibration.`
-        : `Time is up! (${selectedSoundOption.name} + ~1m Vibe) Log a cup to stop vibration.`
+        ? 'Time to drink water! (~1m vibration) Log a cup to stop vibration.'
+        : 'Cup reminder timer finished! (~1m vibration) Log a cup to stop vibration.'
     );
-  }, [goalCompleted, hasDrunkToday, vibrationEnabled, phoneMutedMode, selectedSoundOption]);
+  }, [goalCompleted, hasDrunkToday, vibrationEnabled, phoneMutedMode]);
 
   const syncToBackend = useCallback(
     async (payloadOverride = {}) => {
@@ -795,7 +767,6 @@ export default function App() {
       checklistItems,
       logs,
       vibrationEnabled,
-      selectedSoundId,
       phoneMutedMode,
       buzzIntervalSec,
       pauseEndAtMs,
@@ -811,45 +782,11 @@ export default function App() {
     checklistItems,
     logs,
     vibrationEnabled,
-    selectedSoundId,
     phoneMutedMode,
     buzzIntervalSec,
     pauseEndAtMs,
     pauseRemainingSec,
     timerExpiredAlertActive,
-  ]);
-
-  // Keep exact-date OS notifications scheduled for screen-off & out-of-app vibration
-  useEffect(() => {
-    if (!hasLoadedInitialStateRef.current) return;
-    if (!vibrationEnabled || goalCompleted) {
-      clearScheduledHydrationAlerts();
-      return;
-    }
-
-    const targetEpoch =
-      pauseEndAtMs > Date.now()
-        ? pauseEndAtMs
-        : pauseRemainingSec > 0
-        ? Date.now() + pauseRemainingSec * 1000
-        : Date.now() + 3000;
-
-    scheduleBackgroundHydrationAlerts(
-      targetEpoch,
-      buzzIntervalSec,
-      true,
-      goalCompleted,
-      selectedSoundOption,
-      phoneMutedMode
-    );
-  }, [
-    vibrationEnabled,
-    goalCompleted,
-    pauseEndAtMs,
-    pauseRemainingSec,
-    buzzIntervalSec,
-    selectedSoundOption,
-    phoneMutedMode,
   ]);
 
   useEffect(() => {
@@ -870,9 +807,6 @@ export default function App() {
       if (localSaved) {
         if (localSaved.themeKey && THEMES[localSaved.themeKey]) {
           setThemeKey(localSaved.themeKey);
-        }
-        if (localSaved.selectedSoundId) {
-          setSelectedSoundId(localSaved.selectedSoundId);
         }
         if (typeof localSaved.phoneMutedMode === 'boolean') {
           setPhoneMutedMode(localSaved.phoneMutedMode);
@@ -1040,18 +974,16 @@ export default function App() {
     const sub = AppState.addEventListener('change', (nextState) => {
       if (nextState === 'background' || nextState === 'inactive') {
         if (vibrationEnabled && !goalCompleted) {
-          const targetEpoch =
+          const remainingNow =
             pauseEndAtMs > Date.now()
-              ? pauseEndAtMs
-              : pauseRemainingSec > 0
-              ? Date.now() + pauseRemainingSec * 1000
-              : Date.now() + 2000;
-          scheduleBackgroundHydrationAlerts(
-            targetEpoch,
-            buzzIntervalSec,
+              ? Math.ceil((pauseEndAtMs - Date.now()) / 1000)
+              : pauseRemainingSec;
+          const delaySec = remainingNow > 0 ? remainingNow : MAIN_INTERVAL_SEC;
+          scheduleBackgroundHydrationCycle(
+            delaySec,
+            RETRY_INTERVAL_SEC,
             true,
             goalCompleted,
-            selectedSoundOption,
             phoneMutedMode
           );
         }
@@ -1063,14 +995,12 @@ export default function App() {
         setPauseRemainingSec(remainingNow);
 
         if (remainingNow > 0) {
-          // Do NOT vibrate on app open while cup timer still has remaining seconds
           setTimerExpiredAlertActive(false);
           stopVibrationAlert();
         } else if (pauseEndAtMs > 0 && !goalCompleted && vibrationEnabled) {
-          // Timer expired while app was closed or in background
           setPauseEndAtMs(0);
           setTimerExpiredAlertActive(true);
-          triggerStrongVibration({ enabled: true });
+          triggerOneMinuteVibration({ enabled: true });
         }
       }
     });
@@ -1084,8 +1014,6 @@ export default function App() {
     goalCompleted,
     pauseEndAtMs,
     pauseRemainingSec,
-    buzzIntervalSec,
-    selectedSoundOption,
     phoneMutedMode,
   ]);
 
@@ -1115,7 +1043,7 @@ export default function App() {
       return;
     }
 
-    triggerStrongVibration({ enabled: true });
+    triggerOneMinuteVibration({ enabled: true });
 
     const intervalMs = Math.max(10, buzzIntervalSec) * 1000;
     const buzzLoop = setInterval(() => {
@@ -1123,14 +1051,14 @@ export default function App() {
         return;
       }
 
-      triggerStrongVibration({ enabled: true });
+      triggerOneMinuteVibration({ enabled: true });
 
       const now = Date.now();
       if (now - lastEscalationFiveMinRef.current >= FIVE_MINUTES_MS) {
         lastEscalationFiveMinRef.current = now;
         setTimeout(() => {
           if (!goalCompleted && vibrationEnabled && shouldKeepVibrating) {
-            triggerStrongVibration({ enabled: true });
+            triggerOneMinuteVibration({ enabled: true });
           }
         }, 1200);
       }
@@ -1187,11 +1115,7 @@ export default function App() {
       .reduce((sum, item) => sum + Number(item.amount || 0), 0);
 
     const reachedGoalNow = nextTodayMl >= activeGoalMl;
-    const baseRemainingSec =
-      pauseEndAtMs > Date.now()
-        ? Math.ceil((pauseEndAtMs - Date.now()) / 1000)
-        : pauseRemainingSec;
-    const nextPauseSec = reachedGoalNow ? 0 : baseRemainingSec + addedSeconds;
+    const nextPauseSec = reachedGoalNow ? 0 : Math.max(addedSeconds, MAIN_INTERVAL_SEC);
     const nextPauseEnd = reachedGoalNow ? 0 : Date.now() + nextPauseSec * 1000;
 
     stopVibrationAlert();
@@ -1205,13 +1129,12 @@ export default function App() {
     setDrinkInput('');
     setScreen('home');
 
-    if (!reachedGoalNow && vibrationEnabled && nextPauseEnd > 0) {
-      scheduleBackgroundHydrationAlerts(
-        nextPauseEnd,
-        buzzIntervalSec,
+    if (!reachedGoalNow && vibrationEnabled && nextPauseSec > 0) {
+      scheduleBackgroundHydrationCycle(
+        nextPauseSec,
+        RETRY_INTERVAL_SEC,
         true,
         false,
-        selectedSoundOption,
         phoneMutedMode
       );
     }
@@ -1363,15 +1286,14 @@ export default function App() {
 
     if (!stillGoalFull && vibrationEnabled && nextPauseSec === 0) {
       setTimerExpiredAlertActive(true);
-      triggerStrongVibration({ enabled: true });
-    } else if (!stillGoalFull && vibrationEnabled && nextPauseEnd > 0) {
+      triggerOneMinuteVibration({ enabled: true });
+    } else if (!stillGoalFull && vibrationEnabled && nextPauseSec > 0) {
       setTimerExpiredAlertActive(false);
-      scheduleBackgroundHydrationAlerts(
-        nextPauseEnd,
-        buzzIntervalSec,
+      scheduleBackgroundHydrationCycle(
+        nextPauseSec,
+        RETRY_INTERVAL_SEC,
         true,
         false,
-        selectedSoundOption,
         phoneMutedMode
       );
     } else if (stillGoalFull) {
@@ -1399,58 +1321,23 @@ export default function App() {
     const cleanSec = Math.round(parsed);
     setBuzzIntervalSec(cleanSec);
     if (vibrationEnabled && !goalCompleted) {
-      const targetEpoch =
+      const remainingNow =
         pauseEndAtMs > Date.now()
-          ? pauseEndAtMs
-          : pauseRemainingSec > 0
-          ? Date.now() + pauseRemainingSec * 1000
-          : Date.now() + 3000;
-      scheduleBackgroundHydrationAlerts(
-        targetEpoch,
-        cleanSec,
+          ? Math.ceil((pauseEndAtMs - Date.now()) / 1000)
+          : pauseRemainingSec;
+      scheduleBackgroundHydrationCycle(
+        remainingNow > 0 ? remainingNow : MAIN_INTERVAL_SEC,
+        RETRY_INTERVAL_SEC,
         true,
         false,
-        selectedSoundOption,
         phoneMutedMode
       );
     }
     syncToBackend({
       vibrationIntervalSeconds: cleanSec,
       remindersEnabled: vibrationEnabled,
-      alarmSoundId: selectedSoundId,
     });
     showAlertMessage(`Saved: Repeat interval updated to ${cleanSec} seconds.`);
-  }
-
-  async function handleSelectAlarmSound(option) {
-    setSelectedSoundId(option.id);
-    setSoundModalVisible(false);
-
-    if (vibrationEnabled && !goalCompleted) {
-      triggerStrongVibration({ enabled: true });
-    }
-    if (option.id !== 'silent') {
-      await fireImmediateAlarmNotification(option, false);
-    }
-
-    if (vibrationEnabled && !goalCompleted) {
-      const targetEpoch =
-        pauseEndAtMs > Date.now()
-          ? pauseEndAtMs
-          : pauseRemainingSec > 0
-          ? Date.now() + pauseRemainingSec * 1000
-          : Date.now() + 3000;
-      scheduleBackgroundHydrationAlerts(
-        targetEpoch,
-        buzzIntervalSec,
-        true,
-        false,
-        option,
-        phoneMutedMode
-      );
-    }
-
-    syncToBackend({ alarmSoundId: option.id });
   }
 
   const motivationState = useMemo(() => {
@@ -1572,7 +1459,7 @@ export default function App() {
                 <View style={[styles.timerPill, { backgroundColor: t.primarySoft, borderColor: t.border }]}>
                   <Bell size={16} color={t.primary} />
                   <Text style={[styles.timerPillText, { color: t.text }]}>
-                    Next reminder in {formatSecondsToClock(pauseRemainingSec)} ({selectedSoundOption.name})
+                    Next reminder in {formatSecondsToClock(pauseRemainingSec)}
                   </Text>
                 </View>
               )}
@@ -1581,7 +1468,7 @@ export default function App() {
                 <View style={[styles.timerPill, { backgroundColor: t.dangerSoft, borderColor: t.danger }]}>
                   <AlertCircle size={16} color={t.danger} />
                   <Text style={[styles.timerPillText, { color: t.danger }]}>
-                    Time is up! Vibrating (~1m) + {selectedSoundOption.name} until you log a cup.
+                    Time is up! Vibrating (~1m) until you log a cup.
                   </Text>
                 </View>
               )}
@@ -2228,10 +2115,10 @@ export default function App() {
                 <Volume2 size={20} color={t.primary} />
                 <View style={{ flex: 1, minWidth: 0 }}>
                   <Text style={[styles.statLabel, { color: t.text }]} numberOfLines={1}>
-                    Drink Snooze & Alarm Sound
+                    Drink Snooze & Alarm
                   </Text>
                   <Text style={[styles.smallMeta, { color: t.subtext }]} numberOfLines={1}>
-                    {selectedSoundOption.name} • Repeat every {buzzIntervalSec}s
+                    Repeat every {buzzIntervalSec}s
                   </Text>
                 </View>
               </View>
@@ -2298,7 +2185,7 @@ export default function App() {
                 <View style={{ flex: 1, minWidth: 0, paddingRight: 12 }}>
                   <Text style={[styles.cardHeading, { color: t.text }]}>Hydration Alarm & Vibration</Text>
                   <Text style={[styles.bodyText, { color: t.subtext, marginTop: 4 }]}>
-                    Stays silent while your cup timer counts down, then vibrates even with screen off or outside the app once time expires.
+                    Stays silent while your cup timer counts down, then vibrates (~1m + 5m retries) even when closed or screen off until you log a cup.
                   </Text>
                 </View>
                 <Switch
@@ -2310,18 +2197,15 @@ export default function App() {
                       stopVibrationAlert();
                       clearScheduledHydrationAlerts();
                     } else {
-                      const targetEpoch =
+                      const remainingNow =
                         pauseEndAtMs > Date.now()
-                          ? pauseEndAtMs
-                          : pauseRemainingSec > 0
-                          ? Date.now() + pauseRemainingSec * 1000
-                          : Date.now() + 3000;
-                      scheduleBackgroundHydrationAlerts(
-                        targetEpoch,
-                        buzzIntervalSec,
+                          ? Math.ceil((pauseEndAtMs - Date.now()) / 1000)
+                          : pauseRemainingSec;
+                      scheduleBackgroundHydrationCycle(
+                        remainingNow > 0 ? remainingNow : MAIN_INTERVAL_SEC,
+                        RETRY_INTERVAL_SEC,
                         true,
                         false,
-                        selectedSoundOption,
                         phoneMutedMode
                       );
                     }
@@ -2330,31 +2214,6 @@ export default function App() {
                   trackColor={{ false: t.border, true: t.primary }}
                 />
               </View>
-
-              <TouchableOpacity
-                style={[
-                  styles.soundPickerBox,
-                  { backgroundColor: t.surfaceAlt, borderColor: t.border, marginTop: 14 },
-                ]}
-                onPress={() => setSoundModalVisible(true)}
-              >
-                <View style={styles.rowGapFlex}>
-                  <Bell size={20} color={t.primary} />
-                  <View style={{ flex: 1, minWidth: 0 }}>
-                    <Text style={[styles.statLabel, { color: t.text }]} numberOfLines={1}>
-                      Alarm Sound Choice
-                    </Text>
-                    <Text
-                      style={[styles.smallMeta, { color: t.subtext }]}
-                      numberOfLines={1}
-                      ellipsizeMode="tail"
-                    >
-                      {`${selectedSoundOption.name} — ${selectedSoundOption.subtitle}`}
-                    </Text>
-                  </View>
-                </View>
-                <ChevronRight size={18} color={t.primary} />
-              </TouchableOpacity>
 
               <View
                 style={[
@@ -2418,7 +2277,7 @@ export default function App() {
                 style={[styles.primaryBtn, { backgroundColor: t.primary }]}
                 onPress={handleSaveBuzzInterval}
               >
-                <Text style={styles.primaryBtnText}>Save Interval & Sound</Text>
+                <Text style={styles.primaryBtnText}>Save Interval</Text>
               </TouchableOpacity>
             </View>
           </ScrollView>
@@ -2447,9 +2306,9 @@ export default function App() {
               },
               {
                 title: 'Vibration Triggers Only When Cup Timer Expires',
-                summary: 'Silent during countdown; vibrates even with screen off once time expires.',
+                summary: 'Silent during countdown; ~1m vibration + 5m retries once time expires.',
                 detail:
-                  'Logging a cup adds +20 minutes of silent countdown time. Reopening the app while time remains will not trigger vibration. Once the countdown reaches 0, vibration and alert notifications trigger even when the screen is off or you are outside the app—stopping only when you log a cup or reach your daily target.',
+                  'Logging a cup stops any active vibration, resets your countdown, and schedules background reminders with ~1-minute vibration and 5-minute follow-up retries if you have not logged yet. Reopening the app while time remains will not trigger vibration.',
               },
               {
                 title: 'Current Weather (Locked for the Day)',
@@ -2499,8 +2358,8 @@ export default function App() {
               <Text style={[styles.cardHeading, { color: t.text }]}>Tubig Time</Text>
               <Text style={[styles.bodyText, { color: t.subtext, marginTop: 6 }]}>
                 Daily hydration tracker with locked current Open-Meteo weather targets, persistent
-                intake logs, selectable alarm clock sounds, exact-timer background vibration alerts even when
-                the screen is off, and Cups Drunk limit controls.
+                intake logs, ~1-minute vibration alerts with 5-minute follow-up retries even when
+                screen is off or closed, and Cups Drunk limit controls.
               </Text>
             </View>
 
@@ -2510,7 +2369,7 @@ export default function App() {
               </Text>
               <Text style={[styles.bodyText, { color: t.subtext, marginTop: 6, marginBottom: 8 }]}>
                 • +20 minutes pause added per 1 cup (250 ml) logged{'\n'}• Deleting history logs
-                subtracts their corresponding pause time{'\n'}• Vibration triggers only after the cup timer expires and works even with screen off or outside the app{'\n'}• Stops automatically once you log a cup or reach your daily target
+                subtracts their corresponding pause time{'\n'}• ~1-minute vibration triggers when timer expires and retries every 5 minutes until logged{'\n'}• Stops immediately once you log a cup or reach your daily target
               </Text>
 
               <Text style={[styles.statLabel, { color: t.text, marginTop: 4, marginBottom: 6 }]}>
@@ -2530,65 +2389,6 @@ export default function App() {
             </View>
           </ScrollView>
         )}
-
-        <Modal
-          visible={soundModalVisible}
-          transparent
-          animationType="fade"
-          onRequestClose={() => setSoundModalVisible(false)}
-        >
-          <View style={styles.modalBackdrop}>
-            <View style={[styles.modalCard, { backgroundColor: t.surface, borderColor: t.border }]}>
-              <View style={styles.rowBetween}>
-                <Text style={[styles.cardHeading, { color: t.text }]}>Choose Alarm Sound</Text>
-                <TouchableOpacity onPress={() => setSoundModalVisible(false)}>
-                  <X size={20} color={t.subtext} />
-                </TouchableOpacity>
-              </View>
-              <Text style={[styles.smallMeta, { color: t.subtext, marginTop: 4, marginBottom: 6 }]}>
-                Tap a sound to select and preview:
-              </Text>
-
-              {ALARM_SOUND_OPTIONS.map((option) => {
-                const isSelected = selectedSoundId === option.id;
-                return (
-                  <TouchableOpacity
-                    key={option.id}
-                    style={[
-                      styles.themeOptionBtn,
-                      {
-                        backgroundColor: isSelected ? t.primary : t.surfaceAlt,
-                      },
-                    ]}
-                    onPress={() => handleSelectAlarmSound(option)}
-                  >
-                    <View style={styles.rowBetween}>
-                      <Text
-                        style={[
-                          styles.themeOptionTitle,
-                          { color: isSelected ? '#FFFFFF' : t.text, flex: 1, paddingRight: 8 },
-                        ]}
-                        numberOfLines={1}
-                      >
-                        {option.name}
-                      </Text>
-                      {isSelected ? <CheckCircle2 size={18} color="#FFFFFF" /> : null}
-                    </View>
-                    <Text
-                      style={[
-                        styles.themeOptionSub,
-                        { color: isSelected ? '#E0F2FE' : t.subtext },
-                      ]}
-                      numberOfLines={1}
-                    >
-                      {option.subtitle}
-                    </Text>
-                  </TouchableOpacity>
-                );
-              })}
-            </View>
-          </View>
-        </Modal>
 
         <Modal
           visible={themeModalVisible}
@@ -3105,15 +2905,6 @@ const styles = StyleSheet.create({
     borderRadius: 14,
     borderWidth: 1,
     marginBottom: 10,
-    gap: 10,
-  },
-  soundPickerBox: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    padding: 12,
-    borderRadius: 12,
-    borderWidth: 1,
     gap: 10,
   },
   refRow: {

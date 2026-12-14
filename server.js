@@ -19,11 +19,18 @@ function isFiniteNonNegativeNumber(val) {
   return typeof val === 'number' && Number.isFinite(val) && val >= 0;
 }
 
+function normalizeChecklistStatus(status) {
+  if (status === 'Drank') return 'Drank';
+  if (status === 'Not Drunk' || status === 'Not Yet') return 'Not Drunk';
+  return 'Not Drunk';
+}
+
 const waterLogSchema = new mongoose.Schema(
   {
     id: { type: String, required: true, trim: true },
     timestamp: { type: Number, required: true },
     amount: { type: Number, required: true, min: 0 },
+    cups: { type: Number, default: 0, min: 0 },
     mode: { type: String, enum: ['weather', 'custom'], default: 'weather' },
     time: { type: String, required: true, trim: true },
     date: { type: String, required: true, trim: true },
@@ -38,8 +45,10 @@ const checklistItemSchema = new mongoose.Schema(
     label: { type: String, required: true, trim: true },
     targetMl: { type: Number, required: true, min: 1 },
     targetDate: { type: String, required: true, trim: true },
+    dateKey: { type: String, default: getCurrentDateKey, trim: true },
     createdAt: { type: Number, default: 0 },
-    status: { type: String, enum: ['Drank', 'Not Yet'], default: 'Not Yet' },
+    status: { type: String, enum: ['Drank', 'Not Drunk', 'Not Yet'], default: 'Not Drunk' },
+    isPastLocked: { type: Boolean, default: false },
   },
   { _id: false }
 );
@@ -78,6 +87,15 @@ async function connectDatabase() {
     console.error('MongoDB connection error:', err.message);
   }
 }
+
+app.get('/', (req, res) => {
+  res.json({
+    ok: true,
+    service: 'Tubig_time API',
+    dbConnected: mongoose.connection.readyState === 1,
+    healthEndpoint: '/api/health',
+  });
+});
 
 app.get('/api/health', (req, res) => {
   res.json({
@@ -152,10 +170,19 @@ app.put('/api/hydration/:deviceId/sync', async (req, res) => {
       updateData.themeMode = body.themeMode.trim();
     }
     if (Array.isArray(body.history)) {
-      updateData.history = body.history;
+      updateData.history = body.history.map((item) => ({
+        ...item,
+        cups:
+          typeof item.cups === 'number' && Number.isFinite(item.cups)
+            ? item.cups
+            : Number((Number(item.amount || 0) / 250).toFixed(2)),
+      }));
     }
     if (Array.isArray(body.goalChecklist)) {
-      updateData.goalChecklist = body.goalChecklist;
+      updateData.goalChecklist = body.goalChecklist.map((item) => ({
+        ...item,
+        status: normalizeChecklistStatus(item.status),
+      }));
     }
 
     const synced = await UserHydration.findOneAndUpdate(
@@ -194,22 +221,27 @@ app.delete('/api/hydration/:deviceId', async (req, res) => {
 });
 
 const PORT = Number(process.env.PORT) || 5000;
-const server = app.listen(PORT, '0.0.0.0', async () => {
-  console.log(`Tubig_time backend running on port ${PORT}`);
-  await connectDatabase();
-});
 
-async function shutdown(signal) {
-  console.log(`Received ${signal}. Closing server...`);
-  server.close(async () => {
-    try {
-      await mongoose.connection.close();
-      console.log('MongoDB connection closed.');
-    } finally {
-      process.exit(0);
-    }
+async function startServer() {
+  await connectDatabase();
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Tubig_time backend running on port ${PORT}`);
   });
+
+  async function shutdown(signal) {
+    console.log(`Received ${signal}. Closing server...`);
+    server.close(async () => {
+      try {
+        await mongoose.connection.close();
+        console.log('MongoDB connection closed.');
+      } finally {
+        process.exit(0);
+      }
+    });
+  }
+
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
 }
 
-process.on('SIGINT', () => shutdown('SIGINT'));
-process.on('SIGTERM', () => shutdown('SIGTERM'));
+startServer();
